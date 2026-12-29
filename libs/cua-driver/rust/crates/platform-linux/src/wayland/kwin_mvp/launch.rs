@@ -80,11 +80,13 @@ pub async fn open_app(args: Value) -> Result<Answer, Refusal> {
         }
     };
     let mut command = std::process::Command::new(&executable);
+    // KWrite can outlive its connection. Keep the desktop environment, but
+    // never pass the driver's control settings or per-connection directories.
     command
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| !key.as_encoded_bytes().starts_with(b"CUA_")))
         .env("XDG_RUNTIME_DIR", runtime)
         .env("DBUS_SESSION_BUS_ADDRESS", address)
-        .env_remove("CUA_SYSTEMD_CONTROL_BUS")
-        .env_remove("CUA_SYSTEMD_PERMIT")
         .env("WAYLAND_DISPLAY", display)
         .env("QT_QPA_PLATFORM", "wayland")
         .env("GDK_BACKEND", "wayland")
