@@ -89,7 +89,7 @@ type Windows = BTreeMap<u64, Value>;
 
 /// Labels are shared by every connection on the daemon, and a label belongs
 /// to the connection that used it first. Give each connection its own.
-/// Browser calls name the transport session, which is already unique.
+/// The transport ID itself represents the connection's unnamed session.
 fn scope_label(args: &mut Value, scope: &str, transport: &str) {
     if let Some(Value::String(label)) = args.get_mut("session") {
         if label != transport {
@@ -113,8 +113,13 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
         Ok(match &driver.transport {
             Some(transport) => {
                 scope_label(&mut args, &driver.scope, transport);
-                cua_driver_core::tool_args::apply_session_identity(&mut args, Some(transport));
-                Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
+
+                Box::pin(
+                    driver
+                        .sdk
+                        .call_tool_on_transport(name, args, Some(transport)),
+                )
+                .await?
             }
             None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
         })
@@ -148,10 +153,14 @@ async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResul
                 .as_deref()
                 .context("internal browser view requires a desktop transport session")?;
             scope_label(&mut args, &driver.scope, transport);
-            cua_driver_core::tool_args::apply_session_identity(&mut args, Some(transport));
-            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
-                .await
-                .map_err(anyhow::Error::from)
+
+            Box::pin(
+                driver
+                    .sdk
+                    .call_browser_view_from_trusted_adapter(args, transport),
+            )
+            .await
+            .map_err(anyhow::Error::from)
         })
         .await;
     driver.target.verify()?;
@@ -413,7 +422,7 @@ fn failure_receipt(code: Option<&str>, step: &Value, fallback: &str) -> String {
     if let Some(hint) = failure_hint(code, step) {
         return hint.to_owned();
     }
-    let details = ["phase", "code", "reason", "type_select"]
+    let details = ["phase", "code", "reason"]
         .iter()
         .filter_map(|key| step[*key].as_str())
         .chain(code.filter(|code| step["code"] != *code))
@@ -1191,12 +1200,7 @@ impl Live {
         )
         .await?;
         let data = structured(&result)?;
-        if result.is_error
-            || data["activated"] != true
-            || data["pid"] != view.pid
-            || data["window_id"] != view.window
-            || data["exact_window_effect"]["verified"] != true
-        {
+        if result.is_error || !os::activation_verified(&data, view.pid, view.window) {
             log.fail(format!(
                 "Action {n}: could not verify foreground window. Pointer not moved."
             ));

@@ -212,7 +212,7 @@ pub struct RemovalAccount<'a> {
 }
 
 /// Options for [`Host::setup`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SetupOptions {
     /// Relay or direct.
     pub mode: HostMode,
@@ -243,13 +243,15 @@ pub struct SetupOptions {
     /// before (an earlier choice, or an earlier version's default, is never
     /// changed by setting up again).
     pub provide_spaces: Option<bool>,
-    /// Provided Spaces at once (`None`: [`crate::provided::DEFAULT_MAX_SPACES`]).
+    /// Provided Spaces at once (0: no limit). `None` for this and the limits
+    /// below: what the machine already has when it was set up before, else
+    /// [`crate::provided::DEFAULT_MAX_SPACES`] and no other limit.
     pub max_spaces: Option<u32>,
-    /// Memory the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Memory the provided Spaces may use in total, in GB (0: no limit).
     pub max_memory_gb: Option<u32>,
-    /// Disk the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Disk the provided Spaces may use in total, in GB (0: no limit).
     pub max_disk_gb: Option<u32>,
-    /// How long a provided Space may run, in minutes (`None`/0: no limit).
+    /// How long a provided Space may run, in minutes (0: no limit).
     pub max_run_minutes: Option<u32>,
     /// The `cua` CLI the driver starts the host's cua daemon with when it
     /// is not running (default: this executable when it is `cua`, else
@@ -284,6 +286,35 @@ pub struct SetupOptions {
     /// signed in on is not listed as a new, unconfirmed computer. `None`
     /// (not enrolled, or a pairing code) leaves the relay to flag it.
     pub device_session: Option<String>,
+}
+
+impl std::fmt::Debug for SetupOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupOptions")
+            .field("mode", &self.mode)
+            .field("name", &self.name)
+            .field("allow_rename", &self.allow_rename)
+            .field("allow", &self.allow)
+            .field("driver_bin", &self.driver_bin)
+            .field("runner", &self.runner)
+            .field("share_desktop", &self.share_desktop)
+            .field("provide_spaces", &self.provide_spaces)
+            .field("max_spaces", &self.max_spaces)
+            .field("max_memory_gb", &self.max_memory_gb)
+            .field("max_disk_gb", &self.max_disk_gb)
+            .field("max_run_minutes", &self.max_run_minutes)
+            .field("cua_bin", &self.cua_bin)
+            .field("allow_any_address", &self.allow_any_address)
+            .field("static_relay", &self.static_relay)
+            .field("tailnet", &self.tailnet)
+            .field("download_first", &self.download_first)
+            .field("dedicated", &self.dedicated)
+            .field(
+                "device_session",
+                &self.device_session.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// A relay in static-token mode ([`SetupOptions::static_relay`]).
@@ -454,6 +485,39 @@ pub struct HostPolicy {
     /// (CUA-2602). Written by the cua daemon; read by cua-spacesd.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<ShareEdgeJoin>,
+}
+
+impl HostPolicy {
+    /// This new policy with what setting up again does not change: the limits
+    /// of the machine's `earlier` policy, unless `opts` names others, and its
+    /// owner's share links and edges.
+    fn keeping(mut self, earlier: Option<&HostPolicy>, opts: &SetupOptions) -> Self {
+        if let Some(e) = earlier {
+            self.max_spaces = e.max_spaces;
+            self.max_macos_vms = e.max_macos_vms;
+            self.max_memory_gb = e.max_memory_gb;
+            self.max_disk_gb = e.max_disk_gb;
+            self.max_run_minutes = e.max_run_minutes;
+            if e.owner == self.owner {
+                self.edges = e.edges.clone();
+                if e.shares {
+                    self.shares = true;
+                    self.shares_gateway = self.shares_gateway.or(e.shares_gateway.clone());
+                }
+            }
+        }
+        for (limit, asked) in [
+            (&mut self.max_spaces, opts.max_spaces),
+            (&mut self.max_memory_gb, opts.max_memory_gb),
+            (&mut self.max_disk_gb, opts.max_disk_gb),
+            (&mut self.max_run_minutes, opts.max_run_minutes),
+        ] {
+            if let Some(asked) = asked {
+                *limit = asked;
+            }
+        }
+        self
+    }
 }
 
 /// One share edge to join (see [`HostPolicy::edges`]).
@@ -1802,6 +1866,9 @@ impl Host {
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
             check_libraries(&config.driver_bin)?;
         }
+        // What `cua host config` and the daemon set on this machine before (a
+        // policy that cannot be read is replaced by a new one).
+        let earlier = self.policy().ok().flatten();
         match &opts.mode {
             HostMode::Relay { url } => {
                 let relay = RelayClient::new(url)?;
@@ -1851,13 +1918,11 @@ impl Host {
                         sharing: true,
                         share_desktop: opts.share_desktop,
                         provide_spaces,
-                        max_spaces: opts
-                            .max_spaces
-                            .unwrap_or(crate::provided::DEFAULT_MAX_SPACES),
+                        max_spaces: crate::provided::DEFAULT_MAX_SPACES,
                         max_macos_vms: crate::provided::MACOS_VM_LICENSE_LIMIT,
-                        max_memory_gb: opts.max_memory_gb.unwrap_or(0),
-                        max_disk_gb: opts.max_disk_gb.unwrap_or(0),
-                        max_run_minutes: opts.max_run_minutes.unwrap_or(0),
+                        max_memory_gb: 0,
+                        max_disk_gb: 0,
+                        max_run_minutes: 0,
                         spaces_daemon: Some(self.spaces_daemon(opts.cua_bin.as_deref())),
                         direct: None,
                         tailnet_identity: false,
@@ -1865,7 +1930,8 @@ impl Host {
                         shares: true,
                         shares_gateway: Some(self.shares_gateway()),
                         edges: Vec::new(),
-                    },
+                    }
+                    .keeping(earlier.as_ref(), &opts),
                 )?;
                 // Leftovers of earlier removals the relay missed go now (this
                 // one is live and is never touched), so re-enabling cannot
@@ -1896,12 +1962,7 @@ impl Host {
                 policy.share_desktop = opts.share_desktop;
                 policy.provide_spaces = provide_spaces;
                 policy.dedicated = opts.dedicated;
-                if let Some(m) = opts.max_spaces {
-                    policy.max_spaces = m;
-                }
-                policy.max_memory_gb = opts.max_memory_gb.unwrap_or(0);
-                policy.max_disk_gb = opts.max_disk_gb.unwrap_or(0);
-                policy.max_run_minutes = opts.max_run_minutes.unwrap_or(0);
+                policy = policy.keeping(earlier.as_ref(), &opts);
                 if opts.tailnet {
                     // The tailnet's identity: this machine's tailnet user
                     // owns it, `--allow` names other tailnet users.
@@ -3556,26 +3617,37 @@ impl Host {
         write_json(&path, &pending)
     }
 
+    /// Reads, changes with `f` and saves the pending removals as one step in
+    /// this process, so a removal queued while others are being finished is
+    /// never written over.
+    fn update_pending_removals(&self, f: impl FnOnce(&mut Vec<PendingRemoval>)) -> Result<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.read_pending_removals();
+        f(&mut pending);
+        self.save_pending_removals(&pending)
+    }
+
     fn add_pending_removals(&self, targets: &[PendingRemoval]) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
         }
-        let mut pending = self.read_pending_removals();
-        for t in targets {
-            match pending
-                .iter_mut()
-                .find(|p| p.same(&t.relay_url, &t.machine_id))
-            {
-                // The newest token wins.
-                Some(p) => {
-                    if !t.machine_token.is_empty() {
-                        p.machine_token = t.machine_token.clone();
+        self.update_pending_removals(|pending| {
+            for t in targets {
+                match pending
+                    .iter_mut()
+                    .find(|p| p.same(&t.relay_url, &t.machine_id))
+                {
+                    // The newest token wins.
+                    Some(p) => {
+                        if !t.machine_token.is_empty() {
+                            p.machine_token = t.machine_token.clone();
+                        }
                     }
+                    None => pending.push(t.clone()),
                 }
-                None => pending.push(t.clone()),
             }
-        }
-        self.save_pending_removals(&pending)
+        })
     }
 
     /// The computers (relay URL, machine id) whose removal from a relay is
@@ -3613,33 +3685,40 @@ impl Host {
         account: Option<&RemovalAccount<'_>>,
         live: Option<(String, String)>,
     ) -> Vec<PendingRemoval> {
-        let pending = self.read_pending_removals();
-        if pending.is_empty() {
-            return pending;
-        }
-        let mut left = Vec::new();
-        for mut p in pending {
+        for p in self.read_pending_removals() {
             // Registered again since (setup reuses the id): it is live, not
             // a leftover.
-            if live.as_ref().is_some_and(|(url, id)| p.same(url, id)) {
-                continue;
+            let is_live = live.as_ref().is_some_and(|(url, id)| p.same(url, id));
+            let failed = if is_live {
+                None
+            } else {
+                p.try_delete(account).await.err().map(|e| e.to_string())
+            };
+            if let Some(e) = &failed {
+                tracing::warn!(machine = %p.machine_id, "relay removal still pending: {e}");
             }
-            match p.try_delete(account).await {
-                Ok(()) => {}
-                Err(e) => {
-                    tracing::warn!(machine = %p.machine_id, "relay removal still pending: {e}");
-                    p.last_error = Some(e.to_string());
-                    // A year of refusals is an answer: stop asking.
-                    if now_ms().saturating_sub(p.since_ms) < PENDING_REMOVAL_GIVE_UP_MS {
-                        left.push(p);
+            // A year of refusals is an answer: stop asking.
+            let give_up = now_ms().saturating_sub(p.since_ms) >= PENDING_REMOVAL_GIVE_UP_MS;
+            // Saved one by one, and only this one: others may be queued while
+            // the relay is asked, and the caller may stop waiting.
+            let saved = self.update_pending_removals(|pending| {
+                let queued = |q: &PendingRemoval| {
+                    q.same(&p.relay_url, &p.machine_id) && q.machine_token == p.machine_token
+                };
+                match failed {
+                    Some(e) if !give_up => {
+                        if let Some(q) = pending.iter_mut().find(|q| queued(q)) {
+                            q.last_error = Some(e);
+                        }
                     }
+                    _ => pending.retain(|q| !queued(q)),
                 }
+            });
+            if let Err(e) = saved {
+                tracing::warn!("could not save the pending relay removals: {e}");
             }
         }
-        if let Err(e) = self.save_pending_removals(&left) {
-            tracing::warn!("could not save the pending relay removals: {e}");
-        }
-        left
+        self.read_pending_removals()
     }
 
     /// [`Host::finish_removals`] from [`Host::status`]: with the computer's
@@ -3926,13 +4005,25 @@ async fn confirm_running(
 }
 
 /// The last 3 lines of the driver's log, joined with ` | ` ("" when none).
+///
+/// Reads only the log's end: nothing rotates it, so on a host up for months
+/// it can be larger than memory.
 fn log_tail(log: &Path) -> String {
-    std::fs::read_to_string(log)
-        .map(|t| {
-            let lines: Vec<&str> = t.lines().rev().take(3).collect();
-            lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        })
-        .unwrap_or_default()
+    use std::io::{Read as _, Seek as _};
+    const TAIL_BYTES: u64 = 16 * 1024;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(log)?;
+        let start = f.metadata()?.len().saturating_sub(TAIL_BYTES);
+        f.seek(std::io::SeekFrom::Start(start))?;
+        let mut end = Vec::new();
+        f.take(TAIL_BYTES).read_to_end(&mut end)?;
+        Ok(end)
+    };
+    let end = read().unwrap_or_default();
+    let text = String::from_utf8_lossy(&end);
+    let mut lines: Vec<&str> = text.lines().rev().take(3).collect();
+    lines.reverse();
+    lines.join(" | ")
 }
 
 /// Locates (or downloads) cua-spacesd and installs it at `dest`.
@@ -4270,6 +4361,21 @@ mod tests {
         assert!(host.set_share_edges(&[]).unwrap());
         assert!(host.policy().unwrap().unwrap().edges.is_empty());
         assert!(!tf.exists());
+    }
+
+    /// Only the log's end is read, whatever came before it: here far more
+    /// than fits, and a byte that is not text.
+    #[test]
+    fn the_log_tail_reads_only_the_end() {
+        use std::io::{Seek as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("driver.log");
+        let mut f = std::fs::File::create(&log).unwrap();
+        // Sparse: takes no disk, but reading it whole would take 1 GiB.
+        f.seek(std::io::SeekFrom::Start(1 << 30)).unwrap();
+        f.write_all(b"\xff\none\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(super::log_tail(&log), "two | three | four");
+        assert_eq!(super::log_tail(&dir.path().join("none")), "");
     }
 
     #[tokio::test]

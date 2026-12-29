@@ -272,6 +272,9 @@ pub(crate) mod imp {
             widen: r.widen,
             // Opting out travels as the `cua.relay=off` label.
             relay: None,
+            // Only a host create for another account sets these.
+            create_new: false,
+            public_image: false,
         })
     }
 
@@ -419,6 +422,26 @@ pub(crate) mod imp {
             match self.rt().session_broker() {
                 Some(broker) => server.with_session_broker(broker),
                 None => server,
+            }
+        }
+
+        /// The id of `space`, asked before it is deleted: nothing knows its
+        /// name afterwards. A sandbox no record names keeps its own.
+        fn id_of(&self, space: &str) -> String {
+            match self.spaces().resolve(space) {
+                Ok(id) => id.to_string(),
+                Err(_) => space.to_owned(),
+            }
+        }
+
+        /// Ends what this daemon holds for a Space that was deleted: the
+        /// connection an exec or a call cached (a new Space of the same name
+        /// must not reach the deleted one), its port forwards and its spawn
+        /// capability.
+        async fn ended(&self, id: &str) {
+            self.rt().detach(id).await;
+            if let Some(a) = self.0.spawn_authority() {
+                a.revoke(id);
             }
         }
     }
@@ -734,11 +757,14 @@ pub(crate) mod imp {
             &self,
             req: tonic::Request<pb::ReleaseSpaceRequest>,
         ) -> R<pb::ReleaseSpaceResponse> {
+            let space = req.into_inner().space;
+            let id = self.id_of(&space);
             let message = self
                 .spaces()
-                .delete(&req.into_inner().space)
+                .delete(&space)
                 .await
                 .map_err(|e| st(e.into()))?;
+            self.ended(&id).await;
             ok(pb::ReleaseSpaceResponse { message })
         }
 
@@ -1172,6 +1198,7 @@ pub(crate) mod imp {
         ) -> R<pb::DeleteSpaceResponse> {
             let req = req.into_inner();
             let space = req.space;
+            let id = self.id_of(&space);
             // Its child Spaces go first, unless it keeps them.
             let gone = if req.keep_children {
                 vec![]
@@ -1183,17 +1210,8 @@ pub(crate) mod imp {
                 .delete_tree(&space, req.keep_children)
                 .await
                 .map_err(|e| st(e.into()))?;
-            for child in &gone {
-                self.rt().detach(child).await;
-            }
-            // Drop the connection an exec or a call cached for it: a new
-            // Space of the same name must not reach the deleted one.
-            self.rt().detach(&space).await;
-            // Its capability ends with it (the channel loop also notices).
-            if let Ok(id) = self.spaces().resolve(&space)
-                && let Some(a) = self.0.spawn_authority()
-            {
-                a.revoke(&id.to_string());
+            for id in gone.iter().chain([&id]) {
+                self.ended(id).await;
             }
             ok(pb::DeleteSpaceResponse { message })
         }
@@ -1203,10 +1221,12 @@ pub(crate) mod imp {
             req: tonic::Request<pb::DeleteSpacesRequest>,
         ) -> R<pb::DeleteSpacesResponse> {
             let spaces = req.into_inner().spaces;
+            let ids: Vec<_> = spaces.iter().map(|s| self.id_of(s)).collect();
             let results = self.spaces().delete_many(&spaces).await;
-            // As one delete does: no cached connection reaches a deleted one.
-            for r in results.iter().filter(|r| r.ok) {
-                self.rt().detach(&r.id).await;
+            for (r, id) in results.iter().zip(ids) {
+                if r.ok {
+                    self.ended(&id).await;
+                }
             }
             ok(pb::DeleteSpacesResponse {
                 results: results.iter().map(Into::into).collect(),
@@ -1246,10 +1266,7 @@ pub(crate) mod imp {
                 "stream.open"
             );
             let id = space.id().to_string();
-            let (base, token) = {
-                let info = self.0.info.lock().unwrap();
-                (info.loopback_url.clone(), info.loopback_token.clone())
-            };
+            let base = self.0.info.lock().unwrap().loopback_url.clone();
             if base.is_empty() {
                 return Err(st(Error::Unsupported(
                     "the Space env passthrough needs the daemon's loopback listener".into(),
@@ -1259,22 +1276,27 @@ pub(crate) mod imp {
             let services = space
                 .declared_services()
                 .iter()
-                .map(|(name, svc)| pb::SpaceServiceEndpoint {
-                    name: name.clone(),
-                    url: format!(
-                        "{base}/v1/spaces/{key}/svc/{}",
-                        passthrough::encode_segment(name)
-                    ),
-                    mcp_path: svc.mcp_path.clone(),
+                .map(|(name, svc)| {
+                    let mount =
+                        format!("/v1/spaces/{key}/svc/{}", passthrough::encode_segment(name));
+                    pb::SpaceServiceEndpoint {
+                        name: name.clone(),
+                        url: format!("{base}{mount}"),
+                        mcp_path: svc.mcp_path.clone(),
+                        token: self.rt().grant_service(&mount, &id),
+                    }
                 })
                 .collect();
+            let (env_url, token) = if space.has_spacesd() {
+                let mount = format!("/v1/spaces/{key}/env");
+                let token = self.rt().grant_service(&mount, &id);
+                (format!("{base}{mount}"), token)
+            } else {
+                Default::default()
+            };
             ok(pb::ConnectSpaceResponse {
                 space: Some(record(self.spaces(), &id).await.map_err(st)?),
-                env_url: if space.has_spacesd() {
-                    format!("{base}/v1/spaces/{key}/env")
-                } else {
-                    String::new()
-                },
+                env_url,
                 token,
                 capabilities: space.capabilities().encode_to_vec(),
                 services,
