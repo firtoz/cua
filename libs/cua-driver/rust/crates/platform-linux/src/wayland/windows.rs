@@ -262,6 +262,13 @@ pub(crate) fn list_windows_checked_with_note(
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
+    #[cfg(feature = "kwin-mvp")]
+    if super::kwin_mvp::enabled() {
+        let full_since = filter_pid.is_none().then(std::time::Instant::now);
+        let windows = apply_pid_filter(super::kwin_mvp::list_windows_checked()?, filter_pid);
+        remember_listed_windows(&windows, full_since);
+        return Ok((windows, None));
+    }
     if !is_wayland() {
         return crate::x11::list_windows_checked(filter_pid)
             .map(|windows| (windows, None))

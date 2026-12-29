@@ -37,6 +37,8 @@ type Rect = (i32, i32, u32, u32);
 /// and are named to the caller, so both use one list.
 pub(crate) struct Window {
     target: WindowTarget,
+    #[cfg(feature = "kwin-mvp")]
+    pub(super) proof: Option<std::sync::Arc<wayland::kwin_mvp::WindowProof>>,
     pub(super) instance: Option<u64>,
     info: Option<WindowInfo>,
     /// `None` in a Wayland session.
@@ -59,6 +61,13 @@ impl Window {
 /// context menu the caller wants to read), else its focused, dialog, active
 /// or largest window.
 pub(crate) fn window_of(pid: u32) -> PidWindow {
+    #[cfg(feature = "kwin-mvp")]
+    if crate::kwin_capabilities::requested() {
+        return PidWindow::Listed {
+            windows: crate::window_target::pid_window_target_candidates(i64::from(pid)),
+            note: None,
+        };
+    }
     let in_use = || crate::window_target::fallback(i64::from(pid), false);
     // A KWin handle first: X11's popup and focus reads can't choose among
     // them. Other compositors, and one that doesn't let this executable
@@ -109,6 +118,18 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
         let why = "no such process";
         return Err(refused(pid, id, RefusalCode::WindowNotFound, why));
     }
+    #[cfg(feature = "kwin-mvp")]
+    if crate::kwin_capabilities::requested() {
+        let (info, proof) = wayland::kwin_mvp::WindowProof::begin(pid, id)
+            .map_err(|e| refused(pid, id, RefusalCode::SurfaceIdentityUnproven, e.to_string()))?;
+        return Ok(Window {
+            target,
+            info: Some(info),
+            x11: None,
+            instance: proc_fs::process_instance_id(pid),
+            proof: Some(std::sync::Arc::new(proof)),
+        });
+    }
     let (info, x11) = if wayland::is_wayland() {
         (listed_toplevel(pid, id)?, None)
     } else {
@@ -139,6 +160,8 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
         )
     };
     Ok(Window {
+        #[cfg(feature = "kwin-mvp")]
+        proof: None,
         target,
         instance: proc_fs::process_instance_id(pid),
         info,
@@ -229,13 +252,27 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AtspiSnapshot> {
     // Bounds and element indices come from the same captured AT-SPI
     // traversal. Joining two live walks by ordinal mis-associated Chromium
     // controls when its lazy subtree changed between walks.
-    let snapshot = atspi::snapshot_binds_window(pid, id, tree.window_scoped, tree.trusted)
-        .then(|| AtspiSnapshot::from_nodes_with_bounds(&tree.nodes, &tree.bounds));
+    let bind = atspi::snapshot_binds_window(pid, id, tree.window_scoped, tree.trusted);
+    #[cfg(feature = "kwin-mvp")]
+    let bind = match &window.proof {
+        None => bind,
+        Some(proof) => {
+            let scoped = proof.bindable(bind && tree.window_scoped && tree.trusted);
+            if !scoped {
+                tree.bounds.clear();
+                tree.bounds_complete = false;
+            }
+            scoped
+        }
+    };
+    let snapshot = bind.then(|| AtspiSnapshot::from_nodes_with_bounds(&tree.nodes, &tree.bounds));
     RawTree {
         snapshot,
         walk: tree.outcome(walk.timeout_ms),
         text: std::mem::take(&mut tree.text),
-        complete: tree.trusted && !tree.truncated,
+        complete: tree.trusted
+            && !tree.truncated
+            && (!crate::kwin_capabilities::requested() || bind),
         page_pending: tree.web_content_pending,
         source: TreeSource::Process(ProcessTree {
             trusted: tree.trusted,
@@ -272,6 +309,10 @@ pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
 
 fn take(window: &Window, request: ShotRequest) -> anyhow::Result<WindowShot> {
     let (pid, id) = (window.target.pid.0, window.target.window.0);
+    #[cfg(feature = "kwin-mvp")]
+    if let Some(proof) = &window.proof {
+        return proof.picture();
+    }
     // A preview asks the compositor to scale the image down where it can.
     if request.image_only && request.cap > 0 && window.x11.is_none() {
         if let Some(pixels) = wayland::preview_window(id, pid, request.cap) {

@@ -155,6 +155,8 @@ fn element(bounds: (i32, i32, u32, u32)) -> TokenElement {
     TokenElement::new(
         3,
         CachedElement {
+            numeric_control: None,
+            selection_model: None,
             key: 0,
             identity: AtspiIdentity {
                 bus_name: ":1.42".into(),

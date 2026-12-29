@@ -20,6 +20,8 @@
 use cua_driver_core::wire::Wire;
 
 pub mod health_report;
+#[cfg(target_os = "linux")]
+pub(crate) mod kwin_capabilities;
 pub mod overlay;
 pub mod overlay_capture;
 pub mod registry;

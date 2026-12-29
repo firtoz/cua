@@ -30,6 +30,8 @@ use std::collections::{BTreeMap, HashMap};
 /// One indexed element as the last `get_window_state` snapshot saw it.
 #[derive(Debug, Clone)]
 pub struct CachedElement {
+    pub numeric_control: Option<native::NumericControl>,
+    pub selection_model: Option<native::SelectionWitness>,
     /// Opaque AT-SPI path hash (legacy `element_key`).
     pub key: u64,
     /// Proven identity (unique bus owner + owning frame): what an indexed
@@ -65,7 +67,14 @@ struct Elements {
     /// Role; bus name, path, frame bus name and frame path of the identity;
     /// bus and path of the object reference.
     text: TextColumns<7>,
+    /// Range and selection proofs by index, which few elements have.
+    proofs: HashMap<usize, Proofs>,
 }
+
+type Proofs = (
+    Option<native::NumericControl>,
+    Option<native::SelectionWitness>,
+);
 
 struct Row {
     index: usize,
@@ -98,6 +107,10 @@ impl Elements {
                 disabled: node.enabled == Some(false),
                 in_web_content: node.in_web_content,
             });
+            if node.numeric_control.is_some() || node.selection_model.is_some() {
+                let proofs = (node.numeric_control, node.selection_model.clone());
+                elements.proofs.insert(index, proofs);
+            }
             let object = node.object_ref.as_ref();
             elements.text.push([
                 Some(&node.role),
@@ -121,7 +134,11 @@ impl Elements {
         let row = self.rows.get(at)?;
         let [role, bus_name, path, frame_bus_name, frame_path, bus, object] =
             self.text.row(at).map(|text| text.map(str::to_owned));
+        let (numeric_control, selection_model) =
+            self.proofs.get(&row.index).cloned().unwrap_or_default();
         Some(CachedElement {
+            numeric_control,
+            selection_model,
             key: row.key,
             identity: AtspiIdentity {
                 bus_name: bus_name?,
@@ -229,6 +246,7 @@ mod tests {
     fn node_with_role(index: usize, role: &str) -> AtspiNode {
         AtspiNode {
             numeric_control: None,
+            selection_model: None,
             element_index: Some(index),
             role: role.into(),
             name: None,

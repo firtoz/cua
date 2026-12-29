@@ -2905,6 +2905,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -2915,6 +2916,7 @@ dependencies = [
  "x11rb",
  "xkeysym",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

@@ -46,11 +46,15 @@ pub(super) fn build() -> Value {
 }
 
 fn features(linux: bool, portal_input: bool, portal_capture: bool) -> Value {
-    json!({
+    let mut flags = json!({
         "wayland_native": linux,
         "portal_input": linux && portal_input,
         "portal_capture": linux && portal_capture,
-    })
+    });
+    if linux && cfg!(feature = "kwin-mvp") {
+        flags["kwin_mvp"] = json!(true);
+    }
+    flags
 }
 
 /// The arguments of `command`, then its subcommands as one positional
@@ -126,6 +130,10 @@ mod tests {
         let manifest = build();
         assert_eq!(manifest["schema_version"], "1");
         assert_eq!(manifest["binary_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            manifest["features"].get("kwin_mvp"),
+            cfg!(all(target_os = "linux", feature = "kwin-mvp")).then_some(&Value::Bool(true))
+        );
         assert_eq!(
             manifest["features"],
             features(

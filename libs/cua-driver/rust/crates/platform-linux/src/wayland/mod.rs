@@ -49,9 +49,13 @@ pub mod libei;
 mod libei_input;
 // PipeWire ScreenCast capture backs the portal video route for compositors
 // without wlr-screencopy (KDE/KWin).
+#[cfg(feature = "kwin-mvp")]
+pub(crate) mod kwin_mvp;
 #[cfg(feature = "portal-capture")]
 pub(crate) mod libpipewire;
 pub(crate) mod logical_layout;
+#[cfg(feature = "kwin-mvp")]
+pub(crate) mod main_session;
 pub mod niri;
 pub(crate) mod overlay;
 #[cfg(feature = "portal-capture")]

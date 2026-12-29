@@ -9,6 +9,7 @@ use serde_json::json;
 fn node(actions: Vec<String>) -> AtspiNode {
     AtspiNode {
         numeric_control: None,
+        selection_model: None,
         element_index: Some(1),
         role: "button".to_owned(),
         name: Some("ok".to_owned()),

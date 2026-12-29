@@ -83,6 +83,7 @@ windows = { version = "0.61", features = [
 platform-linux = { path = "../platform-linux" }
 
 [features]
+kwin-mvp = ["platform-linux/kwin-mvp", "cua-driver-sdk/kwin-mvp"]
 default = []
 # Opt-in display-only frame push, structural interrupts and direct cursor
 # motion. The live core and its MCP surfaces ship in the default build.

@@ -31,6 +31,10 @@ mod text;
 mod value;
 mod windows;
 mod wm_chord;
+#[cfg(feature = "kwin-mvp")]
+use crate::wayland::kwin_mvp as seats;
+#[cfg(feature = "kwin-mvp")]
+pub(crate) use wm_chord::split_key_combo;
 
 use crate::{
     input::{foreground, Request},
@@ -104,6 +108,10 @@ impl Os for Native {
         permissions::read().await
     }
     async fn extra(&self, command: Extra) -> Result<ExtraAnswer, Refusal> {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return Err(seats::unavailable());
+        }
         let Extra::ParallelDrag(drags) = command else {
             return Err(Refusal::failed("Linux has no such tool"));
         };
@@ -126,6 +134,16 @@ impl Os for Native {
     };
     fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, Refusal> {
         observe::verify(target)
+    }
+    #[cfg(feature = "kwin-mvp")]
+    fn window_binding(
+        &self,
+        window: &Self::Window,
+    ) -> Option<Arc<dyn cua_driver_core::window_control::WindowBinding>> {
+        window
+            .proof
+            .clone()
+            .map(|proof| proof as Arc<dyn cua_driver_core::window_control::WindowBinding>)
     }
     fn walk_tree(&self, window: &observe::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot> {
         observe::walk(window, walk)
@@ -161,6 +179,19 @@ impl Os for Native {
                 Ok((screen.width as u32, screen.height as u32))
             }
         }
+    }
+    #[cfg(feature = "kwin-mvp")]
+    fn live_image_size(
+        &self,
+        window: Option<WindowTarget>,
+        id: &str,
+    ) -> Result<(u32, u32), Refusal> {
+        if crate::kwin_capabilities::requested() {
+            let target = window.ok_or_else(seats::unavailable)?;
+            return seats::live_image_size(target.pid.0, target.window.0, id)
+                .map_err(|e| Refusal::new(RefusalCode::SurfaceIdentityUnproven, e.to_string()));
+        }
+        self.action_size(window)
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.capture_service)
@@ -202,9 +233,17 @@ impl Os for Native {
         worked(spawn_blocking(move || Ok(bring_to_front(pid, named))).await)?
     }
     async fn click(&self, input: Input<Self, Click>) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return seats::click(self, input).await;
+        }
         self.send_click(input).await
     }
     async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return Err(seats::unavailable());
+        }
         self.button_target(input).await
     }
     fn pointer_down(&self, button: &Button) -> Sent {
@@ -216,24 +255,52 @@ impl Os for Native {
         Ok(button.sent(ActionTransport::LinuxXSendEvent))
     }
     async fn hover(&self, input: Input<Self, Hover>) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return seats::hover(self, input).await;
+        }
         self.send_hover(input).await
     }
     async fn drag(&self, input: Input<Self, Drag>) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return seats::drag(self, input).await;
+        }
         self.send_drag(input).await
     }
     async fn scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return seats::scroll(self, input).await;
+        }
         self.send_scroll(input).await
     }
     async fn key(&self, input: Input<Self, Key>) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return seats::key(self, input).await;
+        }
         self.send_key(input).await
     }
     async fn type_text(&self, input: Input<Self, Text>) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return seats::type_text(self, input).await;
+        }
         self.send_text(input).await
     }
     async fn set_value(&self, input: Input<Self, String>) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return seats::set_value(self, input).await;
+        }
         self.send_value(input).await
     }
     async fn invoke_menu(&self, input: Menu) -> Sent {
+        #[cfg(feature = "kwin-mvp")]
+        if crate::kwin_capabilities::requested() {
+            return Err(seats::unavailable());
+        }
         self.send_menu(input).await
     }
     fn after_release(guard: &Self::ForegroundGuard) -> cua_driver_core::os::AfterRelease {
@@ -271,9 +338,11 @@ impl Os for Native {
         OsCapabilities {
             // The native synthetic seat refuses if unavailable. It cannot fall
             // back to primary-seat input after admission.
-            independent_drag: crate::wayland::agent_seat::serves_session(),
+            independent_drag: crate::kwin_capabilities::requested()
+                || crate::wayland::agent_seat::serves_session(),
             // libei injects to whichever window the compositor focused.
-            pixels_need_focus: crate::wayland::is_wayland(),
+            pixels_need_focus: !crate::kwin_capabilities::requested()
+                && crate::wayland::is_wayland(),
             ..OsCapabilities::LINUX
         }
     }

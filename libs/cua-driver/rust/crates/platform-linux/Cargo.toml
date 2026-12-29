@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zeroize = { workspace = true, optional = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+uuid = { workspace = true, optional = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -119,6 +121,8 @@ xkeysym = "0.2"
 dirs = "5"
 
 [features]
+# Local feasibility only; deliberately absent from normal builds.
+kwin-mvp = ["dep:uuid", "dep:zeroize", "serde_json/float_roundtrip"]
 default = []
 linux-example = []
 # GNOME/KDE input is pure Rust plus libxkbcommon, which is available in the

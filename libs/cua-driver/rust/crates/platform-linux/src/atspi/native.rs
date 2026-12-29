@@ -14,8 +14,19 @@
 //! nodes accepted by the shared [`is_indexable`] capability predicate.
 //! `perform_action` and `set_value` index into that same ordered set.
 
+#[cfg(feature = "kwin-mvp")]
+mod kwin;
 mod numeric;
+mod selection;
+#[cfg(feature = "kwin-mvp")]
+use kwin::{
+    isolated_kwin_origin, kwin_geometry_contract, resolve_kwin_frame, GTK_WIDGET_WINDOW_CONTRACT,
+    GTK_WIDGET_WINDOW_EXTENTS,
+};
+#[cfg(feature = "kwin-mvp")]
+pub(crate) use kwin::{kwin_control_bounds, kwin_element_geometry_refusal, value_request};
 pub use numeric::NumericControl;
+pub use selection::SelectionWitness;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -3538,6 +3549,10 @@ async fn resolve_window_frame(
     xid: u64,
     seeds: &[RawObjectRef],
 ) -> Option<usize> {
+    #[cfg(feature = "kwin-mvp")]
+    if crate::wayland::kwin_mvp::enabled() {
+        return resolve_kwin_frame(conn, pid, xid, seeds).await;
+    }
     if crate::wayland::kwin_capture::listed(xid) {
         use crate::wayland::kwin_capture;
         if !kwin_capture::knows_window(xid) {
@@ -3933,7 +3948,12 @@ async fn read_node<'a>(
             let value = interface_of::<ValueProxy<'_>>(&acc).await?;
             let numeric = async {
                 numeric::supported_role(&role_lower).then_some(())?;
-                numeric::observe(&value).await.ok()
+                let states = if isolated_kwin() {
+                    Some(state.as_ref()?)
+                } else {
+                    None
+                };
+                numeric::observe(&value, states).await.ok()
             };
             let (current, numeric) = tokio::join!(call(value.current_value()), numeric);
             let current = current?.ok()?;
@@ -4517,6 +4537,15 @@ async fn collect_visited_bounded_opts<'a>(
         return Ok(Some(unresponsive_collected()));
     };
 
+    #[cfg(feature = "kwin-mvp")]
+    let seeds = if crate::wayland::kwin_mvp::enabled() && xid != 0 {
+        selection::scope_seeds(conn, pid, xid, &seeds)
+            .await
+            .unwrap_or(seeds)
+    } else {
+        seeds
+    };
+
     // Resolve which seed is the caller's window before walking, from the same
     // child list the walk is about to seed from. Re-reading `get_children()`
     // later could observe a different window set, and an ordinal resolved
@@ -4526,7 +4555,9 @@ async fn collect_visited_bounded_opts<'a>(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
-    if scoped_frame.is_none() && crate::wayland::kwin_capture::listed(xid) {
+    if scoped_frame.is_none()
+        && (crate::wayland::kwin_capture::listed(xid) || (xid != 0 && isolated_kwin()))
+    {
         return Ok(Some(Collected {
             visited: Vec::new(),
             scoped_frame: None,
@@ -5205,6 +5236,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             }
             nodes.push(AtspiNode {
                 numeric_control: v.numeric_control,
+                selection_model: None,
                 element_index: Some(idx),
                 role: v.role.clone(),
                 name: if name.trim().is_empty() {
@@ -5879,6 +5911,20 @@ pub(super) fn walk_tree_bounded_with_timeout(
             nodes,
             observations,
         } = render(&visited, scoped_frame);
+        #[cfg(feature = "kwin-mvp")]
+        let mut nodes = nodes;
+        #[cfg(feature = "kwin-mvp")]
+        if crate::wayland::kwin_mvp::enabled() && scoped_frame.is_some() && truncation.is_none() {
+            let _ = before_snapshot_deadline(
+                backstop,
+                OP_DEADLINE.scope(deadline, async {
+                    if let Ok(conn) = shared_connection().await {
+                        selection::enrich(conn, &mut nodes, pid, xid).await;
+                    }
+                }),
+            )
+            .await;
+        }
         let bounds_started = std::time::Instant::now();
         // Bounds resolution shares the deadline, but a walk that consumed the
         // whole budget must still yield *some* frames (element-index clicks
@@ -13100,7 +13146,21 @@ pub(crate) fn snapshot_binds_window(
     (trusted && window_scoped) || unscoped_walk_proven()
 }
 
+fn isolated_kwin() -> bool {
+    #[cfg(feature = "kwin-mvp")]
+    {
+        crate::wayland::kwin_mvp::enabled()
+    }
+    #[cfg(not(feature = "kwin-mvp"))]
+    {
+        false
+    }
+}
+
 fn requires_frame_identity(xid: u64) -> bool {
+    if xid != 0 && isolated_kwin() {
+        return true;
+    }
     is_registration_window(xid) || crate::wayland::kwin_capture::listed(xid)
 }
 
@@ -13498,6 +13558,46 @@ async fn element_and_display_bounds(
     // distinct per-widget WINDOW coords instead. On Wayland / when no X11
     // window resolves, `offset` is None and we keep the legacy Screen path
     // so non-X11 behaviour is unchanged.
+    #[cfg(feature = "kwin-mvp")]
+    if crate::wayland::kwin_mvp::enabled() {
+        if let Some(scope) = scoped_frame {
+            if let Some(top) = visited
+                .iter()
+                .find(|v| v.frame_ordinal == scope && v.depth == 0)
+            {
+                if let Some(Ok(metadata)) = call(top.acc.get_attributes()).await {
+                    if metadata.contains_key("gtk:component-surface-contract") {
+                        let Some(Ok(windows)) =
+                            call(crate::wayland::kwin_mvp::owned_native_windows(pid)).await
+                        else {
+                            return (
+                                Vec::new(),
+                                Vec::new(),
+                                false,
+                                Some("KWin exact projection unavailable".to_owned()),
+                            );
+                        };
+                        let action_nodes: Vec<_> =
+                            visited.iter().filter(|v| is_indexable(v)).collect();
+                        let mut bounds = Vec::new();
+                        for (idx, node) in
+                            scoped_component_nodes(&action_nodes, scoped_frame, |n| {
+                                (n.frame_ordinal, n.has_component)
+                            })
+                        {
+                            let Some(Ok(metadata)) = call(node.acc.get_attributes()).await else {
+                                continue;
+                            };
+                            if let Ok((x, y, w, h)) = selection::project(&metadata, &windows, xid) {
+                                bounds.push((idx, x.round() as i32, y.round() as i32, w, h));
+                            }
+                        }
+                        return (bounds, Vec::new(), !deadline_passed(), None);
+                    }
+                }
+            }
+        }
+    }
     let window_title = visited.iter().find_map(|node| {
         (scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
             && matches!(
@@ -13511,24 +13611,50 @@ async fn element_and_display_bounds(
     // un-timed blocking round-trip; still route both through `bounded_blocking`
     // so this single call site can't stall the walk past its budget (#42).
     let window_title_owned = window_title.map(str::to_owned);
-    let (offset, x11_gtk) = bounded_blocking(move || {
-        window_to_screen_offset_with_x11_gtk(pid, xid, window_title_owned.as_deref())
-    })
-    .await
-    .unwrap_or((None, None));
-    let (kwin_surface, screen_client, client_scale) =
+    let (offset, x11_gtk) = if isolated_kwin() {
+        (None, None)
+    } else {
+        bounded_blocking(move || {
+            window_to_screen_offset_with_x11_gtk(pid, xid, window_title_owned.as_deref())
+        })
+        .await
+        .unwrap_or((None, None))
+    };
+    let (kwin_surface, screen_client, client_scale) = if isolated_kwin() {
+        (None, false, None)
+    } else {
         match kwin_origin(visited, pid, xid, scoped_frame).await {
             Some(KwinOrigin::Surface { origin, scale }) => (Some(origin), false, scale),
             Some(KwinOrigin::Screen { scale }) => (None, true, scale),
             None => (None, false, None),
-        };
-    let mutter_surface = mutter_origin(
-        pid,
-        xid,
-        scoped_toplevel(visited, scoped_frame).map(|node| &node.acc),
-    )
-    .await;
+        }
+    };
+    let mutter_surface = if isolated_kwin() {
+        None
+    } else {
+        mutter_origin(
+            pid,
+            xid,
+            scoped_toplevel(visited, scoped_frame).map(|node| &node.acc),
+        )
+        .await
+    };
     let offset = kwin_surface.or(mutter_surface).or(offset);
+    #[cfg(feature = "kwin-mvp")]
+    let offset = if isolated_kwin() {
+        let origin = isolated_kwin_origin(visited, pid, xid, scoped_frame).await;
+        if origin.is_none() {
+            return (
+                Vec::new(),
+                Vec::new(),
+                false,
+                Some("KWin exact projection unavailable".to_owned()),
+            );
+        }
+        origin
+    } else {
+        offset
+    };
     if crate::wayland::is_wayland()
         && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
         && (offset.is_none() || scoped_frame.is_none())
@@ -13730,6 +13856,30 @@ async fn element_and_display_bounds(
         dlog!("element bounds: SCREEN coords + X11 frame rebase ({ox},{oy})");
     }
 
+    #[cfg(feature = "kwin-mvp")]
+    let widget_contract = if crate::wayland::kwin_mvp::enabled() {
+        let Some(Ok(conn)) = call(shared_connection()).await else {
+            return (
+                Vec::new(),
+                Vec::new(),
+                false,
+                Some("KWin exact projection unavailable".to_owned()),
+            );
+        };
+        match kwin_geometry_contract(conn, pid).await {
+            Ok((None, required)) => required,
+            _ => {
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    Some("KWin exact projection unavailable".to_owned()),
+                )
+            }
+        }
+    } else {
+        false
+    };
     let mut action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
     let action_count = action_nodes.len();
     if include_display {
@@ -13812,6 +13962,15 @@ async fn element_and_display_bounds(
                     .map(|(_, scale)| *scale)
             });
         let on_screen = screen_client && (in_web_content || client_scale.is_some());
+        #[cfg(feature = "kwin-mvp")]
+        if widget_contract {
+            let attrs = call(node.acc.get_attributes()).await?.ok()?;
+            if attrs.get(GTK_WIDGET_WINDOW_EXTENTS).map(String::as_str)
+                != Some(GTK_WIDGET_WINDOW_CONTRACT)
+            {
+                return None;
+            }
+        }
         let comp = interface_of::<ComponentProxy<'_>>(&node.acc).await?;
         let comp = &comp;
         let extents = |wanted| async move {
@@ -13832,7 +13991,12 @@ async fn element_and_display_bounds(
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
-        if coord == CoordType::Window && !node.in_web_doc && scale.is_none() && !on_screen {
+        if coord == CoordType::Window
+            && !node.in_web_doc
+            && scale.is_none()
+            && !on_screen
+            && !isolated_kwin()
+        {
             if let Some(raw) = extents(CoordType::Screen).await {
                 if screen_answer_overrides_window(raw, display, origin_attested) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));

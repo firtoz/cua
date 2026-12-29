@@ -15,6 +15,8 @@ const CHILD: &str = "CUA_TEST_CLICK_ELEMENT";
 
 fn token(bounds: Option<(i32, i32, u32, u32)>) -> TokenElement {
     let observed = CachedElement {
+        numeric_control: None,
+        selection_model: None,
         key: 10,
         identity: AtspiIdentity {
             bus_name: ":1.42".into(),

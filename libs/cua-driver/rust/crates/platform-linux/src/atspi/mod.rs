@@ -49,6 +49,7 @@ pub struct AtspiIdentity {
 pub struct AtspiNode {
     /// Complete finite Value-interface bounds observed with this control.
     pub numeric_control: Option<native::NumericControl>,
+    pub selection_model: Option<native::SelectionWitness>,
     pub element_index: Option<usize>,
     pub role: String,
     pub name: Option<String>,
@@ -989,6 +990,7 @@ pub(crate) fn x11_property_tree(
     let text = TreeText::titled_window(&title, query);
     let root_node = AtspiNode {
         numeric_control: None,
+        selection_model: None,
         // X11 properties identify a window, not an actionable AT-SPI object.
         // Keep this discovery row out of the token projection and snapshot.
         element_index: None,
@@ -1085,6 +1087,7 @@ mod budget_tests {
         let node =
             |idx: usize, role: &str, name: &str, depth: usize, actions: Vec<String>| AtspiNode {
                 numeric_control: None,
+                selection_model: None,
                 element_index: Some(idx),
                 role: role.into(),
                 name: Some(name.into()),

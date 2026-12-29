@@ -41,6 +41,7 @@ oo7 = { version = "=0.6.0", default-features = false, features = ["async-std", "
 
 [features]
 default = []
+kwin-mvp = ["platform-linux/kwin-mvp"]
 portal-input = ["platform-linux/portal-input"]
 portal-capture = ["platform-linux/portal-capture"]
 portal-libei = ["portal-input", "portal-capture"]

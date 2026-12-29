@@ -39,6 +39,8 @@ pub(crate) fn build_registry_with_provider_and_overlay(
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct State {
+    #[cfg(feature = "kwin-mvp")]
+    pub(crate) kwin_controls: Arc<crate::wayland::kwin_mvp::Controls>,
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<CaptureService>,
@@ -56,6 +58,8 @@ impl State {
         let snapshots = Arc::new(Snapshots::new());
         cua_driver_core::observations::register_runtime_store(&snapshots);
         Arc::new(Self {
+            #[cfg(feature = "kwin-mvp")]
+            kwin_controls: Arc::default(),
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_service,
@@ -114,7 +118,36 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     r.prompt_probe = Some(Arc::new(crate::security_prompt::check));
 
     cua_driver_core::video::set_video_backend(crate::video::start);
-    cursor_overlay::tools::bind_sessions(&mut r, state.cursor_registry.clone());
+    #[cfg(feature = "kwin-mvp")]
+    let native_cursor = crate::kwin_capabilities::requested();
+    #[cfg(not(feature = "kwin-mvp"))]
+    let native_cursor = false;
+    #[cfg(feature = "kwin-mvp")]
+    if native_cursor {
+        let controls = state.kwin_controls.clone();
+        r.retain_hook(cua_driver_core::session::register_scoped_cursor_visibility(
+            Arc::new(move |id| controls.cursor_visible(id)),
+        ));
+        let controls = state.kwin_controls.clone();
+        r.on_session_end(move |id| controls.cleanup_session(id));
+        r.session_clipboard = Some(state.kwin_controls.clone());
+        use crate::wayland::kwin_mvp;
+        use cua_driver_core::window_control::{register, register_operation};
+        register(&mut r, state.kwin_controls.clone());
+        let windows = r
+            .get_def("list_windows")
+            .expect("desktop window inventory")
+            .clone();
+        register_operation(&mut r, windows, |args| async move {
+            kwin_mvp::list_window_records(&args).await
+        });
+        if std::env::var("CUA_KWIN_SESSION_PROFILE").as_deref() == Ok("main-input-v1") {
+            register_operation(&mut r, kwin_mvp::open_app_definition(), kwin_mvp::open_app);
+        }
+    }
+    if !native_cursor {
+        cursor_overlay::tools::bind_sessions(&mut r, state.cursor_registry.clone());
+    }
     r.on_session_end(|id| {
         crate::input::forget_master_pointer(id);
         crate::wayland::agent_seat::end_session(id);
@@ -136,5 +169,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     r.register_browser(Arc::new(crate::browser_platform::LinuxBrowserPlatform));
     r.register_recording_tools();
     r.register_session_tools();
+    if crate::kwin_capabilities::requested() {
+        r.runtime_policy = Some(Arc::new(
+            crate::kwin_capabilities::KwinRuntimePolicy::selected(),
+        ));
+    }
     r
 }
