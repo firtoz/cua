@@ -3785,6 +3785,7 @@ fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Opti
 struct ReadPlan {
     /// WebKitGTK's web process answers for this node.
     web_process: bool,
+    libreoffice: bool,
     child_cap: usize,
 }
 
@@ -3903,6 +3904,15 @@ async fn read_node<'a>(
     // (the majority of nodes) save a round-trip, and a huge container is
     // never enumerated (see CHILD_ENUMERATION_CAP).
     let children = async {
+        // LibreOffice's Qt bridge can report a disposed palette as a child
+        // after the dropdown closes. GetChildren then aborts soffice. Keep
+        // the toolbar button and its actions, and only walk an expanded menu.
+        if plan.libreoffice
+            && role_lower == "button with drop down"
+            && !state.is_some_and(|s| s.contains(State::Expanded))
+        {
+            return Some(Ok(Vec::new()));
+        }
         match count {
             Some(Ok(_)) if child_count == 0 || child_count > plan.child_cap => Some(Ok(Vec::new())),
             // Count unavailable (older bridges, error): fall back to the
@@ -4121,6 +4131,7 @@ mod node_read_tests {
             "GetRoleName" if is("document") => conn.reply(&header, &"document web").await,
             "GetRoleName" if is("label") => conn.reply(&header, &"label").await,
             "GetRoleName" if is("tooltip") => conn.reply(&header, &"tool tip").await,
+            "GetRoleName" if is("dropdown") => conn.reply(&header, &"button with drop down").await,
             // WebKit's bridge names only its text nodes.
             "GetRoleName" if is("web") => {
                 conn.reply(&header, &if is("static") { "text" } else { "" })
@@ -4142,6 +4153,9 @@ mod node_read_tests {
             "GetState" => {
                 let mut state = StateSet::new(State::Enabled);
                 state.insert(State::Showing);
+                if is("expanded") {
+                    state.insert(State::Expanded);
+                }
                 if is("defunct") {
                     state = StateSet::new(State::Defunct);
                 }
@@ -4216,6 +4230,7 @@ mod node_read_tests {
 
     const NATIVE: ReadPlan = ReadPlan {
         web_process: false,
+        libreoffice: false,
         child_cap: CHILD_ENUMERATION_CAP,
     };
     const WEBKIT: ReadPlan = ReadPlan {
@@ -4282,6 +4297,27 @@ mod node_read_tests {
                     "GetState",
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn a_closed_libreoffice_dropdown_can_retain_a_disposed_child() {
+        let Some(app) = app(5) else { return };
+        let vcl = ReadPlan {
+            libreoffice: true,
+            ..NATIVE
+        };
+        for (path, plan, walk) in [
+            ("/dropdown", vcl, false),
+            ("/expanded_dropdown", vcl, true),
+            ("/dropdown", NATIVE, true),
+            ("/button", vcl, true),
+        ] {
+            let (facts, asked) = app.read(path, plan);
+            assert_eq!(facts.child_count, 1);
+            assert_eq!(facts.actions[0], "click");
+            assert_eq!(asked.iter().any(|call| call == "GetChildren"), walk);
+            assert_eq!(!facts.children.unwrap().unwrap().is_empty(), walk);
         }
     }
 
@@ -4680,8 +4716,14 @@ async fn collect_visited_bounded_opts<'a>(
     let child_cap = max_elements
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
+    let libreoffice = bounded_blocking(move || process_name(pid))
+        .await
+        .flatten()
+        .as_deref()
+        == Some("soffice.bin");
     let plan = |node: &Unvisited| ReadPlan {
         web_process: node.web_view.is_some(),
+        libreoffice,
         child_cap,
     };
 
