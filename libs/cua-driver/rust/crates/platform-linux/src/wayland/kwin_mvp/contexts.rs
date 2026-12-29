@@ -4,6 +4,11 @@
 use super::*;
 
 fn endpoint(rows: &Value, pid: u32, window: u64, acquire: bool) -> anyhow::Result<String> {
+    // KWin deliberately returns {} when this session cannot be admitted.
+    anyhow::ensure!(
+        !rows.as_object().is_some_and(|obj| obj.is_empty()),
+        "KWin withheld agent contexts. Check that the Agent Seats login is active and unlocked"
+    );
     let rows = rows
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("native context discovery invalid"))?;
@@ -209,6 +214,15 @@ mod tests {
                 {"token":1,"pid":10,"id":"first","control_root":""},
                 {"token":2,"pid":20,"id":"second","control_root":""}]}})
     }
+    #[test]
+    fn denied_discovery_never_selects_a_default_seat() {
+        for acquire in [true, false] {
+            let error = endpoint(&json!({}), 10, 1, acquire).unwrap_err();
+            assert!(error.to_string().contains("withheld agent contexts"));
+            assert!(endpoint(&json!({"unknown":1}), 10, 1, acquire).is_err());
+        }
+    }
+
     #[test]
     fn exact_target_and_explicit_acquisition_select_separate_contexts() {
         let a = "/org/cua/KWinMvp";
