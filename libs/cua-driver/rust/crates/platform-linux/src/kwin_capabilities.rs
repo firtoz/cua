@@ -24,6 +24,61 @@ fn narrow_input_claims(name: &str, caps: &mut Vec<Value>) {
     });
 }
 
+// The generic Linux hints describe X11 and portal delivery. The private
+// compositor route only accepts input to the granted window.
+fn describe_controlled_input(name: &str, tool: &mut Value) {
+    if name == "window_control" {
+        let details = tool["description"].as_str().unwrap_or_default();
+        tool["description"] = json!(format!(
+            "Acquire with task_handoff:true and a named session. Reuse that session for every call. {details}"
+        ));
+        return;
+    }
+    let details = match name {
+        "drag" => "Hold the left button along one path in a controlled window. Give path as [[x,y],...] including press and release, or use from_x/from_y/to_x/to_y. For several strokes in the same view, send one run_steps with a single fresh capture_id and one drag per stroke.",
+        "click" => "Click a controlled window. Use count 2 for a left double-click or button right for a single context click. Locate controls with a fresh element_token or use x/y from the window image and its capture_id. Observe again after opening a menu or changing tools.",
+        "hover" => "Move the agent pointer to x/y in the controlled window's fresh screenshot with its capture_id.",
+        "scroll" => "Scroll at x/y in the controlled window's fresh screenshot with its capture_id.",
+        _ => return,
+    };
+    tool["description"] = json!(details);
+    let props = &mut tool["inputSchema"]["properties"];
+    for (key, value, hint) in [
+        ("scope", "window", "Use the controlled window."),
+        (
+            "coordinate_frame",
+            "window",
+            "Use window screenshot coordinates.",
+        ),
+        ("delivery_mode", "background", "Use the agent seat."),
+    ] {
+        if let Some(field) = props.get_mut(key) {
+            field["enum"] = json!([value]);
+            field["description"] = json!(hint);
+        }
+    }
+    props["pid"]["description"] = json!("Process ID from list_windows.");
+    props["window_id"]["description"] = json!("Window ID from the same list_windows row.");
+    if let Some(target) = props.get_mut("target") {
+        target["description"] = json!("Exact window target instead of flat pid and window_id.");
+        target["properties"]["kind"]["enum"] = json!(["window"]);
+    }
+    if name == "drag" {
+        props["button"]["enum"] = json!(["left"]);
+        props.as_object_mut().unwrap().remove("modifier");
+        props["from_x"]["description"] = json!("Start X in window screenshot pixels.");
+        props["duration_ms"]["maximum"] = json!(5000);
+        props["duration_ms"]["description"] = json!("Default 500 ms. A two-point drag takes 0–2000 ms. Longer paths need at least 1 ms per segment and at most 5000 ms total.");
+        props["steps"]["maximum"] = json!(100);
+        props["steps"]["description"] =
+            json!("Steps for a straight drag. A curve follows each supplied point.");
+    } else if name == "click" {
+        props["button"]["enum"] = json!(["left", "right"]);
+        props["count"]["maximum"] = json!(2);
+        props.as_object_mut().unwrap().remove("hold");
+    }
+}
+
 /// Observation-only pilot policy is enforced before session/provider mutation.
 fn session_profile_refusal(profile: Option<&str>, tool: &str) -> Option<&'static str> {
     match profile {
@@ -101,6 +156,9 @@ impl RuntimeToolPolicy for KwinRuntimePolicy {
             definition["capabilities"] = json!([]);
         } else if let Some(caps) = definition["capabilities"].as_array_mut() {
             narrow_input_claims(&name, caps);
+        }
+        if available && selected == "main-input-v1" {
+            describe_controlled_input(&name, definition);
         }
     }
 
