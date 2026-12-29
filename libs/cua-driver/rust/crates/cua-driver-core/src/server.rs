@@ -931,15 +931,8 @@ async fn dispatch_request(
                 // Authorization and dispatch see the integer window id a
                 // decimal-string argument names (#5617).
                 cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
-                if !provider.is_known_tool(&call.name) {
-                    return Response::ok(
-                        id,
-                        tool_error_result(
-                            format!("Unknown tool: {}", call.name),
-                            serde_json::json!({"code": "unknown_tool"}),
-                        ),
-                    );
-                }
+                // A restricted provider also hides disallowed names from
+                // is_known_tool. Keep its refusal independent of registration.
                 if let Some(code) = provider.public_tool_refusal(&call.name) {
                     return Response::ok(
                         id,
@@ -949,6 +942,15 @@ async fn dispatch_request(
                                 "The selected provider does not permit this tool",
                                 serde_json::json!({"code": code}),
                             ),
+                        ),
+                    );
+                }
+                if !provider.is_known_tool(&call.name) {
+                    return Response::ok(
+                        id,
+                        tool_error_result(
+                            format!("Unknown tool: {}", call.name),
+                            serde_json::json!({"code": "unknown_tool"}),
                         ),
                     );
                 }
@@ -999,6 +1001,10 @@ mod dispatch_contract_tests {
 
     #[async_trait::async_trait]
     impl ToolProvider for NeverInvokeProvider {
+        fn public_tool_refusal(&self, name: &str) -> Option<&'static str> {
+            (name == "hidden").then_some("observation_only")
+        }
+
         fn is_known_tool(&self, name: &str) -> bool {
             name == "get_config"
         }
@@ -1021,12 +1027,34 @@ mod dispatch_contract_tests {
     }
 
     #[tokio::test]
+    async fn legacy_policy_refusal_precedes_unknown_tool() {
+        for (name, code) in [("hidden", "observation_only"), ("unknown", "unknown_tool")] {
+            let req = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": {}}
+            }))
+            .unwrap();
+            let response = handle_request(req, serde_json::json!(1), &NeverInvokeProvider).await;
+            let wire = serde_json::to_value(response).unwrap();
+            assert_eq!(wire["result"]["isError"], true);
+            assert_eq!(wire["result"]["structuredContent"]["code"], code);
+        }
+    }
+
+    #[tokio::test]
     async fn modern_invalid_requests_never_execute_tools() {
         for (version, capabilities, name, arguments, expected_code) in [
             (
                 "2026-07-28",
                 serde_json::json!({}),
                 "unknown",
+                serde_json::json!({}),
+                -32602,
+            ),
+            (
+                "2026-07-28",
+                serde_json::json!({}),
+                "hidden",
                 serde_json::json!({}),
                 -32602,
             ),
