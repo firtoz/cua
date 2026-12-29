@@ -31,6 +31,9 @@ pub struct Call {
     /// `x,y` are screen pixels: `scope:"desktop"` or `coordinate_frame:"desktop"`.
     pub desktop_frame: bool,
     pub capture_id: Option<String>,
+    /// Provenance only. The engine consumed this image when it converted
+    /// the point to native pixels. No second action can spend it.
+    pub(crate) admitted_image: Option<String>,
 }
 
 impl Call {
@@ -57,6 +60,10 @@ impl Call {
         )
         .because(reason)
         .into())
+    }
+
+    pub fn admitted_image(&self) -> Option<&str> {
+        self.admitted_image.as_deref()
     }
 
     pub fn session(&self) -> Option<&str> {

@@ -283,6 +283,7 @@ pub(crate) fn window_response<S: crate::observations::SnapshotPayload>(
         wire,
     };
     let WindowObservation {
+        context,
         platform,
         window,
         walked,
@@ -302,6 +303,21 @@ pub(crate) fn window_response<S: crate::observations::SnapshotPayload>(
     let mut notes = Vec::new();
     if let Some(facts) = &facts {
         wire::window_facts(window.pid.0, facts, &mut structured, &mut notes);
+    }
+    if let Some(context) = context {
+        structured[context.control.0] = context.control.1;
+        if !context.dialogs.is_empty() {
+            structured["dialogs"] = json!(context.dialogs);
+        }
+        if !context.popups.is_empty() {
+            structured["popups"] = json!(context.popups);
+        }
+        if let Some(code) = context.targeting_refusal {
+            structured["element_targeting_supported"] = json!(false);
+            structured["element_targeting_refusal"] = json!({
+                "code":code, "summary":"Cannot verify element coordinates for this native window. Use its screenshot instead."
+            });
+        }
     }
     let shown = match image.as_ref().map(|image| &image.extent) {
         Some(Extent::At(frame)) => Some(frame),

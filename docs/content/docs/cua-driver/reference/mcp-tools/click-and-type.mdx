@@ -390,9 +390,33 @@ Native Win32 combos select matching text and send CBN_SELENDOK and CBN_SELCHANGE
 
 ### `clipboard_read`
 
+Effect: read-only. Platforms: macOS, Linux, Windows.
+
+<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
+<Tab value="macOS">
+
 List available system clipboard types and optionally return privacy-sensitive plain text. Clipboard content is never retained in telemetry.
 
-Effect: read-only. Platforms: macOS, Linux, Windows.
+</Tab>
+<Tab value="Linux">
+
+List available clipboard types and optionally return privacy-sensitive plain text. Clipboard content is never retained in telemetry. Under KWin window control this reads the agent's private clipboard; pass clipboard:"user" to read the user's, only when the task asks for it.
+
+**Linux parameters**
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="clipboard_read--linux--clipboard"></span>`clipboard` | `"agent" \| "user"` |  | Whose clipboard: `agent` or `user`. Under KWin window control each agent has a private clipboard and it is the default; ask for `user` only when the task needs the user's own clipboard. Elsewhere the only clipboard is the user's. |
+
+</Tab>
+<Tab value="Windows">
+
+List available system clipboard types and optionally return privacy-sensitive plain text. Clipboard content is never retained in telemetry.
+
+</Tab>
+</Tabs>
+
+**Parameters on every platform**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -401,9 +425,33 @@ Effect: read-only. Platforms: macOS, Linux, Windows.
 
 ### `clipboard_write`
 
+Effect: destructive, idempotent. Platforms: macOS, Linux, Windows.
+
+<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
+<Tab value="macOS">
+
 Replace the system clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. Returns the available types for read-back before paste.
 
-Effect: destructive, idempotent. Platforms: macOS, Linux, Windows.
+</Tab>
+<Tab value="Linux">
+
+Replace the clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. Returns the available types for read-back before paste. Under KWin window control this is the agent's private clipboard; pass clipboard:"user" to change the user's, only when the task asks for it.
+
+**Linux parameters**
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="clipboard_write--linux--clipboard"></span>`clipboard` | `"agent" \| "user"` |  | Whose clipboard: `agent` or `user`. Under KWin window control each agent has a private clipboard and it is the default; ask for `user` only when the task needs the user's own clipboard. Elsewhere the only clipboard is the user's. |
+
+</Tab>
+<Tab value="Windows">
+
+Replace the system clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. Returns the available types for read-back before paste.
+
+</Tab>
+</Tabs>
+
+**Parameters on every platform**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

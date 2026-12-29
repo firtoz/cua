@@ -93,7 +93,7 @@ fn get_window_state() -> ToolContract {
 fn clipboard_read() -> ToolContract {
     let mut contract = contract::<ClipboardReadInput, ClipboardReadOutput>(
         "clipboard_read",
-        "List available system clipboard types and optionally return privacy-sensitive plain text. Clipboard content is never retained in telemetry.",
+        "List available clipboard types and optionally return privacy-sensitive plain text. Clipboard content is never retained in telemetry. Under KWin window control this reads the agent's private clipboard; pass clipboard:\"user\" to read the user's, only when the task asks for it.",
         &["clipboard.read", "clipboard.types"],
         ToolAnnotations {
             read_only: true,
@@ -110,7 +110,7 @@ fn clipboard_read() -> ToolContract {
 fn clipboard_write() -> ToolContract {
     let mut contract = contract::<ClipboardWriteInput, ClipboardWriteOutput>(
         "clipboard_write",
-        "Replace the system clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. Returns the available types for read-back before paste.",
+        "Replace the clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. Returns the available types for read-back before paste. Under KWin window control this is the agent's private clipboard; pass clipboard:\"user\" to change the user's, only when the task asks for it.",
         &["clipboard.write", "clipboard.write.text", "clipboard.write.image", "clipboard.write.file_url", "clipboard.types"],
         ToolAnnotations {
             read_only: false,

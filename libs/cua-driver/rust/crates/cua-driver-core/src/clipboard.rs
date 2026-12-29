@@ -19,7 +19,40 @@ pub trait ClipboardBackend: Send + Sync {
     fn write_file_url(&self, absolute_path: &str) -> Result<(), String>;
 }
 
-fn normalize_types(mut types: Vec<String>) -> Vec<String> {
+/// A selected route owns both scopes. Even a refusal must not fall through
+/// to the system backend. The driver supplies the authenticated session.
+#[async_trait::async_trait]
+pub trait SessionClipboardRoute: Send + Sync {
+    async fn invoke(
+        &self,
+        session: &str,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> crate::window_control::Response;
+}
+
+pub(crate) async fn routed(
+    route: Option<&Arc<dyn SessionClipboardRoute>>,
+    session: &str,
+    name: &str,
+    args: &serde_json::Value,
+    scope: Option<cua_driver_contract::ClipboardScope>,
+) -> Option<ToolResult> {
+    if let Some(route) = route {
+        return Some(crate::window_control::render(
+            route.invoke(session, name, args).await,
+        ));
+    }
+    (scope == Some(cua_driver_contract::ClipboardScope::Agent)).then(|| {
+        crate::window_control::refusal(
+            "clipboard_agent_unsupported",
+            "This desktop has no private agent clipboard.",
+        )
+        .into()
+    })
+}
+
+pub fn normalize_types(mut types: Vec<String>) -> Vec<String> {
     types.sort();
     types.dedup();
     types
@@ -138,6 +171,51 @@ mod tests {
     }
 
     struct UnavailableClipboard;
+
+    struct Denied;
+    #[async_trait::async_trait]
+    impl SessionClipboardRoute for Denied {
+        async fn invoke(
+            &self,
+            session: &str,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> crate::window_control::Response {
+            assert_eq!(session, "bound");
+            Err(crate::window_control::refusal(
+                "window_control_revoked",
+                "Revoked",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn session_clipboard_never_falls_through_to_system_on_failure() {
+        let route: Arc<dyn SessionClipboardRoute> = Arc::new(Denied);
+        let args = serde_json::json!({"session":"label"});
+        for name in ["clipboard_read", "clipboard_write"] {
+            let denied = routed(Some(&route), "bound", name, &args, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                denied.structured_content.unwrap()["code"],
+                "window_control_revoked"
+            );
+            let unsupported = routed(
+                None,
+                "bound",
+                name,
+                &args,
+                Some(cua_driver_contract::ClipboardScope::Agent),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                unsupported.structured_content.unwrap()["code"],
+                "clipboard_agent_unsupported"
+            );
+        }
+    }
 
     impl ClipboardBackend for UnavailableClipboard {
         fn available_formats(&self) -> Result<Vec<String>, String> {

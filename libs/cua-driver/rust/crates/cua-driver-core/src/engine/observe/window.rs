@@ -403,6 +403,7 @@ async fn shoot<B: Os>(seen: &Seen<B>, read: &WindowRead) -> Option<(ShotRead, Du
 
 /// What only a read that has both halves can say.
 pub(super) struct Observed<S> {
+    pub binding: Option<Arc<dyn crate::window_control::WindowBinding>>,
     pub window: WindowTarget,
     pub walked: Option<Walked<S>>,
     pub shot: Option<ShotRead>,
@@ -488,6 +489,7 @@ async fn observe<B: Os>(os: &B, read: &WindowRead) -> Result<Observed<B::Snapsho
     };
     let launch_wait = walked.as_ref().map_or(Duration::ZERO, |w| w.launch_wait());
     Ok(Observed {
+        binding: os.window_binding(&seen.window),
         window,
         walked,
         shot,
@@ -663,6 +665,7 @@ fn geometry(
 /// Data needed to render a read. Native element handles already belong to
 /// the session ring and are never transferred to the transport.
 pub struct WindowObservation {
+    pub(crate) context: Option<crate::window_control::WindowContext>,
     pub window: WindowTarget,
     pub(crate) platform: cua_driver_contract::Platform,
     pub(crate) walked: Option<Walked<()>>,
@@ -682,6 +685,7 @@ fn finish<B: Os>(
     observed: Observed<B::Snapshot>,
 ) -> Result<WindowObservation, Refusal> {
     let Observed {
+        binding,
         window,
         mut walked,
         shot,
@@ -691,6 +695,10 @@ fn finish<B: Os>(
     } = observed;
     let (pid, window_id) = window.key();
     let started = Instant::now();
+    let context = binding
+        .as_ref()
+        .map(|binding| binding.validate(shot.as_ref().is_some_and(|s| s.shot.is_ok())))
+        .transpose()?;
     let attempts = shot.as_ref().map(|shot| shot.attempts.clone());
     let (image, failure) = match shot.map(|read| read.shot) {
         None => (None, None),
@@ -776,7 +784,17 @@ fn finish<B: Os>(
             unanswered: w.unanswered,
         }
     });
+    if let Some(binding) = binding {
+        let capture = image
+            .as_ref()
+            .and_then(|im| Some((im.capture_id.as_deref()?, im.size.delivered)));
+        let snapshot = update
+            .id
+            .filter(|_| update.recorded && walked.as_ref().is_some_and(|w| w.bound));
+        binding.publish(call.session(), capture, snapshot);
+    }
     Ok(WindowObservation {
+        context,
         platform: B::PLATFORM,
         window,
         walked,

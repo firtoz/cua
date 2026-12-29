@@ -15,6 +15,18 @@ use cua_driver_core::server::ToolProvider;
 use cua_driver_sdk::{CuaDriver, CuaDriverSession, TrustedSessionOptions};
 use serde_json::{json, Value};
 
+// A request on a build without its platform registry must never silently
+// select a different provider, including on the single-process live surface.
+pub(crate) fn require_supported_profile() -> anyhow::Result<()> {
+    #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
+    if std::env::var_os("CUA_KWIN_SESSION_PROFILE").is_some_and(|v| !v.is_empty())
+        || std::env::var("CUA_KWIN_MVP_NESTED").as_deref() == Ok("1")
+    {
+        anyhow::bail!("unsupported_session_profile");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct PublicSessionState {
     known: HashSet<String>,
@@ -63,6 +75,7 @@ pub struct SdkAdapter {
 
 impl SdkAdapter {
     pub async fn load(driver: Arc<CuaDriver>) -> anyhow::Result<Arc<Self>> {
+        require_supported_profile()?;
         let tools_list = fetch_tools_list(&driver).await?;
         let runtime_prefix = driver.runtime_scope_prefix().ok_or_else(|| {
             anyhow::anyhow!("SDK adapter requires a directly owned embedded runtime")
@@ -133,6 +146,13 @@ impl SdkAdapter {
                 cua_driver_core::tool_schema::refresh_window_timeout(&mut tool["inputSchema"]);
             }
         }
+        if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.retain(|entry| {
+                self.driver
+                    .local_public_tool_refusal(entry["name"].as_str().unwrap_or(""))
+                    .is_none()
+            });
+        }
         list
     }
 
@@ -141,10 +161,14 @@ impl SdkAdapter {
     }
 
     pub fn is_known_tool(&self, name: &str) -> bool {
-        self.driver.local_is_known_tool(name).unwrap_or(false)
+        self.driver.local_public_tool_refusal(name).is_none()
+            && self.driver.local_is_known_tool(name).unwrap_or(false)
     }
 
     pub fn describe(&self, name: &str) -> Option<Value> {
+        if self.driver.local_public_tool_refusal(name).is_some() {
+            return None;
+        }
         self.inventory()
             .get("tools")?
             .as_array()?
@@ -181,6 +205,15 @@ impl SdkAdapter {
             return Ok(
                 json!({"isError":true,"content":[{"type":"text","text":"runtime authorization suspended"}],"structuredContent":{"status":"refused","refusal":{"code":"authorization_suspended","message":"runtime authorization suspended"}}}),
             );
+        }
+        if let Some(code) = self.driver.local_public_tool_refusal(name) {
+            return serde_json::to_value(
+                cua_driver_core::protocol::ToolResult::error(
+                    "The selected provider does not permit this tool",
+                )
+                .with_structured(json!({"code":code})),
+            )
+            .map_err(|error| error.to_string());
         }
         let _lifecycle = if matches!(name, "start_session" | "end_session") {
             Some(self.session_lifecycle.lock().await)
@@ -399,6 +432,9 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
             "capabilities": field(tool, "capabilities", json!([])),
             "risk": tool["risk"],
         });
+        if let Some(support) = tool.get("backend_support") {
+            daemon_tool["backend_support"] = support.clone();
+        }
         if let Some(output_schema) = tool.get("outputSchema") {
             daemon_tool["output_schema"] = output_schema.clone();
         }
@@ -415,6 +451,10 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
 
 #[async_trait::async_trait]
 impl ToolProvider for SdkAdapter {
+    fn public_tool_refusal(&self, name: &str) -> Option<&'static str> {
+        self.driver.local_public_tool_refusal(name)
+    }
+
     fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
         std::borrow::Cow::Borrowed(self.inventory())
     }
@@ -475,6 +515,7 @@ mod tests {
                 },
                 "capabilities": ["probe.read"],
                 "risk": {"level": "low"},
+                "backend_support": {"classification":"unavailable"},
                 "outputSchema": {
                     "type": "object",
                     "required": ["value"],
@@ -495,6 +536,10 @@ mod tests {
             json!(["value"])
         );
         assert_eq!(daemon["tools"][0]["read_only"], true);
+        assert_eq!(
+            daemon["tools"][0]["backend_support"]["classification"],
+            "unavailable"
+        );
         assert_eq!(
             daemon["enforcement_adapters"][0]["id"],
             "browser_prepare.existing_profile"

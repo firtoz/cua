@@ -833,6 +833,7 @@ fn an_unanswered_walk_ends_the_call_only_without_an_image() {
             unanswered: Some(waited),
         });
         let observed = Observed {
+            binding: None,
             window: WINDOW,
             walked,
             shot: Some(shot.into()),

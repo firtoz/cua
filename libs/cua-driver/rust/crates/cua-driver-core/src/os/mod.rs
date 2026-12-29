@@ -158,6 +158,12 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
 
     type Window: Send + Sync + 'static;
+    fn window_binding(
+        &self,
+        _window: &Self::Window,
+    ) -> Option<std::sync::Arc<dyn crate::window_control::WindowBinding>> {
+        None
+    }
     const PROBES: WindowProbes<Self::Window> = WindowProbes::NONE;
     /// Prove that the window exists and belongs to the process.
     fn verify_window(&self, target: WindowTarget) -> Result<Self::Window, Refusal>;
@@ -196,6 +202,15 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn captures(&self) -> Option<&CaptureService>;
     /// The live action frame in window pixels or primary desktop units.
     fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal>;
+    /// A platform with compositor-bound frames can check the live identity
+    /// and dimensions against this particular image without recapturing it.
+    fn live_image_size(
+        &self,
+        window: Option<WindowTarget>,
+        _id: &str,
+    ) -> Result<(u32, u32), Refusal> {
+        self.action_size(window)
+    }
     /// Whether an image may leave the driver now: the screen can lock after
     /// it was taken.
     fn admit_capture(&self) -> anyhow::Result<()> {

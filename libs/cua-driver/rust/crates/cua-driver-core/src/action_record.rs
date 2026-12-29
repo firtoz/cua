@@ -68,6 +68,7 @@ pub enum ActionTransport {
     LinuxHyprlandIsolatedInput,
     LinuxHyprlandForegroundInput,
     LinuxX11ConfigureWindow,
+    LinuxKwinIsolatedInput,
     BrowserCdpInputMouse,
 }
 
@@ -92,6 +93,7 @@ impl ActionTransport {
             | Self::WindowsPostMessage
             | Self::LinuxPty
             | Self::LinuxXSendEvent
+            | Self::LinuxKwinIsolatedInput
             | Self::LinuxHyprlandIsolatedInput => ActionRoute::SyntheticEvents,
             Self::MacosCgEventHid
             | Self::WindowsTargetedInjection

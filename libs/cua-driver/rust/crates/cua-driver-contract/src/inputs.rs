@@ -131,6 +131,10 @@ fn scroll_by_schema(generator: &mut SchemaGenerator) -> Schema {
     ScrollBy::json_schema(generator)
 }
 
+fn clipboard_scope_schema(generator: &mut SchemaGenerator) -> Schema {
+    ClipboardScope::json_schema(generator)
+}
+
 fn click_count_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "integer", "minimum": 1, "maximum": 3 })
 }
@@ -811,6 +815,13 @@ impl ToolInput for TypeTextInput {
     const TOOL_NAME: &'static str = "type_text";
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardScope {
+    Agent,
+    User,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct ClipboardReadInput {
@@ -818,6 +829,12 @@ pub struct ClipboardReadInput {
     /// Clipboard content is privacy-sensitive and is never retained in telemetry.
     #[serde(default)]
     pub include_text: bool,
+    /// Whose clipboard: `agent` or `user`. Under KWin window control each agent has a
+    /// private clipboard and it is the default; ask for `user` only when the task needs the
+    /// user's own clipboard. Elsewhere the only clipboard is the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "clipboard_scope_schema")]
+    pub clipboard: Option<ClipboardScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -844,6 +861,12 @@ pub struct ClipboardWriteInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub file_path: Option<String>,
+    /// Whose clipboard: `agent` or `user`. Under KWin window control each agent has a
+    /// private clipboard and it is the default; ask for `user` only when the task needs the
+    /// user's own clipboard. Elsewhere the only clipboard is the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "clipboard_scope_schema")]
+    pub clipboard: Option<ClipboardScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -146,6 +146,11 @@ impl<B: Os> Session<B> {
         step: bool,
     ) -> Result<ToolResult, ToolResult> {
         let d = &self.driver.services;
+        if let Some(policy) = &d.runtime_policy {
+            if let Some(result) = policy.admit(name, &args).await {
+                return Err(result.into());
+            }
+        }
         let def = d
             .get_def(name)
             .ok_or_else(|| ToolResult::error(format!("Unknown tool: {name}")))?;

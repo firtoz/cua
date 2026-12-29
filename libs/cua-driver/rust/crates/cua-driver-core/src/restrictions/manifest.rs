@@ -338,6 +338,7 @@ impl Resources {
             }
             "get_browser_state" => target() || entries(&b["existing_profiles"]).any(window),
             "get_window_state"
+            | "window_control"
             | "get_desktop_state"
             | "click"
             | "drag"

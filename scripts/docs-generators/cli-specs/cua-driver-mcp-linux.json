@@ -1446,12 +1446,20 @@
    "read_only": false
   },
   {
-   "description": "List available system clipboard types and optionally return privacy-sensitive plain text. Clipboard content is never retained in telemetry.",
+   "description": "List available clipboard types and optionally return privacy-sensitive plain text. Clipboard content is never retained in telemetry. Under KWin window control this reads the agent's private clipboard; pass clipboard:\"user\" to read the user's, only when the task asks for it.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "clipboard": {
+      "description": "Whose clipboard: `agent` or `user`. Under KWin window control each agent has a\nprivate clipboard and it is the default; ask for `user` only when the task needs the\nuser's own clipboard. Elsewhere the only clipboard is the user's.",
+      "enum": [
+       "agent",
+       "user"
+      ],
+      "type": "string"
+     },
      "include_text": {
       "default": false,
       "description": "Return plain-text clipboard content in addition to the available types.\nClipboard content is privacy-sensitive and is never retained in telemetry.",
@@ -1469,12 +1477,20 @@
    "read_only": true
   },
   {
-   "description": "Replace the system clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. Returns the available types for read-back before paste.",
+   "description": "Replace the clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. Returns the available types for read-back before paste. Under KWin window control this is the agent's private clipboard; pass clipboard:\"user\" to change the user's, only when the task asks for it.",
    "destructive": true,
    "idempotent": true,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "clipboard": {
+      "description": "Whose clipboard: `agent` or `user`. Under KWin window control each agent has a\nprivate clipboard and it is the default; ask for `user` only when the task needs the\nuser's own clipboard. Elsewhere the only clipboard is the user's.",
+      "enum": [
+       "agent",
+       "user"
+      ],
+      "type": "string"
+     },
      "file_path": {
       "description": "Absolute path to a local file to place on the clipboard as a file URL.",
       "type": "string"
@@ -1749,6 +1765,15 @@
       ],
       "type": "string"
      },
+     "cursor.card": {
+      "description": "Card with Take over and Stop task beside a reserved window on KWin. on (default). off: no card; Ctrl+Alt+Esc still takes over, and a paused or blocked window keeps its card. Applies to the next reservation.",
+      "enum": [
+       "on",
+       "off",
+       "default"
+      ],
+      "type": "string"
+     },
      "get_window_state.max_depth": {
       "description": "Saved get_window_state depth cap for reads that omit max_depth and pass no query or full_output: 1 or more, or 0 to clear it and use no depth cap. A max_depth passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once.",
       "minimum": 0,
@@ -1789,6 +1814,15 @@
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "window_sharing": {
+      "description": "Reserved windows on KWin. shared (default): the user keeps clicking and typing in the window; the agent waits while they do. exclusive: the user's clicks and keys are blocked until they take over. Applies to the next reservation.",
+      "enum": [
+       "shared",
+       "exclusive",
+       "default"
+      ],
       "type": "string"
      }
     },

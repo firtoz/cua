@@ -144,6 +144,9 @@ impl Wire {
         delegated: Option<&Arc<dyn Bound>>,
     ) -> ToolResult {
         crate::tool_args::sanitize_reserved_args(&mut args);
+        if let Some(code) = self.public_tool_refusal(name) {
+            return failure(code, "The selected provider does not permit this tool");
+        }
         if !self.is_known_tool(name) {
             return ToolResult::error(format!("Unknown tool: {name}"));
         }

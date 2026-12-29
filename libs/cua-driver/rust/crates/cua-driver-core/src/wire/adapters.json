@@ -161,6 +161,7 @@
     "id": "desktop_input",
     "idle_ttl_seconds": 1800,
     "operations": [
+      "window_control",
       "click",
       "hover",
       "drag",
@@ -474,6 +475,7 @@
       "public_session",
       "operation",
       "content_kind",
+      "clipboard",
       "permission_mode",
       "managed_policy_sha256",
       "user_policy_sha256"

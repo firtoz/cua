@@ -45,14 +45,25 @@ impl Drop for RuntimeCleanup {
     }
 }
 
+/// Additional restrictions selected by the trusted native provider. These
+/// can narrow a session, never bypass the driver's normal restrictions.
+#[async_trait::async_trait]
+pub trait RuntimeToolPolicy: Send + Sync {
+    fn public_tool_refusal(&self, name: &str) -> Option<&'static str>;
+    fn describe_tool(&self, definition: &mut Value);
+    async fn admit(&self, name: &str, args: &Value) -> Option<crate::window_control::Refusal>;
+}
+
 #[derive(Default)]
 pub struct Services {
+    pub runtime_policy: Option<Arc<dyn RuntimeToolPolicy>>,
     pub(crate) instance: String,
     defs: Vec<ToolDef>,
     pub(crate) operations: HashMap<String, Operation>,
     pub recording: Arc<RecordingSession>,
     pub(crate) settings: Option<Arc<Settings>>,
     pub(crate) clipboard: Option<Arc<dyn ClipboardBackend>>,
+    pub session_clipboard: Option<Arc<dyn crate::clipboard::SessionClipboardRoute>>,
     pub(crate) provider: Option<Arc<dyn ProtectedConsentProvider>>,
     pub(crate) browser: Option<Arc<BrowserEngine>>,
     pub(crate) health: Option<HealthReportTool>,
@@ -67,6 +78,9 @@ pub struct Services {
     pub prompt_probe: Option<Probe<crate::command::Target>>,
 }
 impl Services {
+    pub fn public_tool_refusal(&self, name: &str) -> Option<&'static str> {
+        self.runtime_policy.as_ref()?.public_tool_refusal(name)
+    }
     pub(crate) fn new() -> Self {
         Self {
             instance: uuid::Uuid::new_v4().simple().to_string(),
@@ -511,7 +525,14 @@ impl Wire {
             .defs
             .iter()
             .filter(|d| self.is_running() && self.driver.base().listable(&d.name))
-            .map(ToolDef::to_list_entry)
+            .filter(|d| self.public_tool_refusal(&d.name).is_none())
+            .map(|d| {
+                let mut entry = d.to_list_entry();
+                if let Some(policy) = &self.runtime_policy {
+                    policy.describe_tool(&mut entry);
+                }
+                entry
+            })
             .collect();
         json!({"tools":tools,"capability_version":CAPABILITY_VERSION,"schema_version":TOOLS_LIST_SCHEMA_VERSION,"enforcement_adapters":enforcement_adapter_inventory_json()})
     }

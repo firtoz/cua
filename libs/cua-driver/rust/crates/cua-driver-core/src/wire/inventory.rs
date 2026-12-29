@@ -31,6 +31,8 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
         | "run_steps"
         | "invoke_menu"
         | "launch_app"
+        | "open_app"
+        | "window_control"
         | "bring_to_front"
         | "set_window_frame"
         | "start_session"

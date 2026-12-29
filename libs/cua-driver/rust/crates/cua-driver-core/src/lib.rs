@@ -93,6 +93,7 @@ pub use driver::{
 pub use restrictions::{Decision, DeliveryPolicy, Restrictions, Rule};
 pub mod config_file;
 pub mod config_tools;
+pub mod control_settings;
 pub mod coordinate_space;
 pub mod cursor_events;
 pub mod cursor_hook;
@@ -149,6 +150,7 @@ pub mod ui_tree_revision;
 pub mod user_activity;
 pub mod walk_budget;
 pub mod walk_defaults;
+pub mod window_control;
 pub mod window_inspection;
 pub mod window_observation;
 pub mod window_state_view;

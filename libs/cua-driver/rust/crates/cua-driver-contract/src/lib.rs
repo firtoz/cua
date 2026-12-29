@@ -50,12 +50,12 @@ pub use cursor::{
     classify_cursor_semantics, CursorAction, CursorDelivery, CursorSemantics, CursorTarget,
 };
 pub use inputs::{
-    ActionTarget, ClickButton, ClickInput, ClickPosition, ClipboardReadInput, ClipboardWriteInput,
-    CursorBadgeSelection, DesktopMetadata, DragInput, EndSessionInput, GetAgentCursorStateInput,
-    GetDesktopStateInput, GetSessionInput, HoverInput, InputDeliveryMode, InvokeMenuInput,
-    LegacyClickInput, ListSessionsInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
-    SetAgentCursorInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
-    MULTI_CALL_SESSION_DESCRIPTION,
+    ActionTarget, ClickButton, ClickInput, ClickPosition, ClipboardReadInput, ClipboardScope,
+    ClipboardWriteInput, CursorBadgeSelection, DesktopMetadata, DragInput, EndSessionInput,
+    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, HoverInput, InputDeliveryMode,
+    InvokeMenuInput, LegacyClickInput, ListSessionsInput, PressKeyInput, ScrollBy, ScrollDirection,
+    ScrollInput, SetAgentCursorInput, SetWindowFrameInput, StartSessionInput, ToolInput,
+    TypeTextInput, MULTI_CALL_SESSION_DESCRIPTION,
 };
 pub use outputs::{
     advertised_output_schema, conforming_error_envelope, is_refusal_envelope,

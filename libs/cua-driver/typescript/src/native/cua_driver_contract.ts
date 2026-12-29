@@ -1161,12 +1161,47 @@ const FfiConverterTypeClickInput = (() => {
     return new FFIConverter();
 })();
 
+export enum ClipboardScope {
+    Agent,
+    User
+}
+
+const FfiConverterTypeClipboardScope = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = ClipboardScope;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return ClipboardScope.Agent;
+                case 2: return ClipboardScope.User;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case ClipboardScope.Agent: return ordinalConverter.write(1, into);
+                case ClipboardScope.User: return ordinalConverter.write(2, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
 export type ClipboardReadInput = {
     /**
      * Return plain-text clipboard content in addition to the available types.
      * Clipboard content is privacy-sensitive and is never retained in telemetry.
      */
     includeText: boolean,
+    /**
+     * Whose clipboard: `agent` or `user`. Under KWin window control each agent has a
+     * private clipboard and it is the default; ask for `user` only when the task needs the
+     * user's own clipboard. Elsewhere the only clipboard is the user's.
+     */
+    clipboard?: ClipboardScope,
     /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
@@ -1196,15 +1231,18 @@ const FfiConverterTypeClipboardReadInput = (() => {
         read(from: RustBuffer): TypeName {
             return {
                 includeText: FfiConverterBool.read(from),
+                clipboard: FfiConverterOptionalTypeClipboardScope.read(from),
                 session: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterBool.write(value.includeText, into);
+            FfiConverterOptionalTypeClipboardScope.write(value.clipboard, into);
             FfiConverterOptionalString.write(value.session, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterBool.allocationSize(value.includeText) +
+             FfiConverterOptionalTypeClipboardScope.allocationSize(value.clipboard) +
              FfiConverterOptionalString.allocationSize(value.session);
 
         }
@@ -1281,6 +1319,12 @@ export type ClipboardWriteInput = {
      */
     filePath?: string,
     /**
+     * Whose clipboard: `agent` or `user`. Under KWin window control each agent has a
+     * private clipboard and it is the default; ask for `user` only when the task needs the
+     * user's own clipboard. Elsewhere the only clipboard is the user's.
+     */
+    clipboard?: ClipboardScope,
+    /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
      */
@@ -1311,6 +1355,7 @@ const FfiConverterTypeClipboardWriteInput = (() => {
                 text: FfiConverterOptionalString.read(from),
                 imagePath: FfiConverterOptionalString.read(from),
                 filePath: FfiConverterOptionalString.read(from),
+                clipboard: FfiConverterOptionalTypeClipboardScope.read(from),
                 session: FfiConverterOptionalString.read(from)
             };
         }
@@ -1318,12 +1363,14 @@ const FfiConverterTypeClipboardWriteInput = (() => {
             FfiConverterOptionalString.write(value.text, into);
             FfiConverterOptionalString.write(value.imagePath, into);
             FfiConverterOptionalString.write(value.filePath, into);
+            FfiConverterOptionalTypeClipboardScope.write(value.clipboard, into);
             FfiConverterOptionalString.write(value.session, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterOptionalString.allocationSize(value.text) +
              FfiConverterOptionalString.allocationSize(value.imagePath) +
              FfiConverterOptionalString.allocationSize(value.filePath) +
+             FfiConverterOptionalTypeClipboardScope.allocationSize(value.clipboard) +
              FfiConverterOptionalString.allocationSize(value.session);
 
         }
@@ -5242,6 +5289,9 @@ const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConve
 // FfiConverter for ClickButton | undefined
 const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverterTypeClickButton);
 
+// FfiConverter for ClipboardScope | undefined
+const FfiConverterOptionalTypeClipboardScope = new FfiConverterOptional(FfiConverterTypeClipboardScope);
+
 // FfiConverter for Array<string>
 const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
 
@@ -5387,6 +5437,7 @@ export default Object.freeze({
     FfiConverterTypeClickPosition,
     FfiConverterTypeClipboardReadInput,
     FfiConverterTypeClipboardReadOutput,
+    FfiConverterTypeClipboardScope,
     FfiConverterTypeClipboardWriteInput,
     FfiConverterTypeClipboardWriteOutput,
     FfiConverterTypeCursorAction,

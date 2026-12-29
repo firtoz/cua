@@ -287,9 +287,11 @@ impl<B: Os, T> Input<B, T> {
         };
         let service = os.captures().ok_or_else(invalid)?;
         let native = os.clone();
-        let live = crate::desktop_state::spawn_blocking(move || native.action_size(window))
-            .await
-            .map_err(Refusal::task)??;
+        let id = self.call.capture_id.clone().ok_or_else(invalid)?;
+        let live =
+            crate::desktop_state::spawn_blocking(move || native.live_image_size(window, &id))
+                .await
+                .map_err(Refusal::task)??;
         service.admit_pixels(&self.call, window, live, point, path, preview)
     }
 }

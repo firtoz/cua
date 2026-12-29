@@ -21,6 +21,12 @@ use crate::wire::Wire;
 /// from reaching through the SDK into its private platform registry.
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
+    /// Public transports must decline a tool outside the active provider's
+    /// contract before any session work. This can only restrict dispatch.
+    fn public_tool_refusal(&self, _name: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Live tool inventory for `tools/list`, including any per-tool
     /// current-state notes that may require asynchronous resolution.
     async fn tools_list(&self) -> serde_json::Value;
@@ -53,6 +59,9 @@ pub trait ToolProvider: Send + Sync {
 
 #[async_trait::async_trait]
 impl ToolProvider for Wire {
+    fn public_tool_refusal(&self, name: &str) -> Option<&'static str> {
+        std::ops::Deref::deref(self).public_tool_refusal(name)
+    }
     async fn tools_list(&self) -> serde_json::Value {
         Wire::tools_list_live(self).await
     }
@@ -928,6 +937,18 @@ async fn dispatch_request(
                         tool_error_result(
                             format!("Unknown tool: {}", call.name),
                             serde_json::json!({"code": "unknown_tool"}),
+                        ),
+                    );
+                }
+                if let Some(code) = provider.public_tool_refusal(&call.name) {
+                    return Response::ok(
+                        id,
+                        conforming_tool_result(
+                            &call.name,
+                            tool_error_result(
+                                "The selected provider does not permit this tool",
+                                serde_json::json!({"code": code}),
+                            ),
                         ),
                     );
                 }

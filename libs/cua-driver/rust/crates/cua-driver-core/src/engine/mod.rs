@@ -177,7 +177,7 @@ impl Said {
 
 fn native_point<B: Os, T>(input: &mut Input<B, T>, point: (f64, f64)) {
     input.point = Some(point);
-    input.call.capture_id = None;
+    input.call.admitted_image = input.call.capture_id.take();
     input.call.pixels = crate::command::Pixels::Native;
 }
 async fn bind_point<B: Os, T>(os: &B, input: &mut Input<B, T>) -> Result<(), Refusal> {

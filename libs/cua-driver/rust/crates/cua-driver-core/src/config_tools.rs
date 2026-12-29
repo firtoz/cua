@@ -5,7 +5,7 @@
 //! so the driver core has no dependency on the renderer.
 
 use crate::{
-    config_file, image_defaults,
+    config_file, control_settings, image_defaults,
     protocol::ToolResult,
     tool_args::ArgsExt,
     walk_defaults::{self, WalkLimits},
@@ -105,6 +105,9 @@ pub fn register(
             "description":"Max dimension for screenshot resizing (0 = no limit)."
         }),
     );
+    if cfg!(target_os = "linux") {
+        properties.extend(control_settings::config_schema_properties());
+    }
     let settings = Arc::new(Settings {
         config,
         sessions,
@@ -161,11 +164,18 @@ impl Settings {
             "image": image_defaults::config_json(),
             "get_window_state": walk_defaults::config_json(self.limits),
         });
+        if cfg!(target_os = "linux") {
+            payload["window_sharing"] =
+                json!(control_settings::sharing(None).unwrap_or_default().as_str());
+        }
         if read_only {
             payload["schema_version"] = json!(1);
             payload["source_sha"] = json!(option_env!("CUA_DRIVER_SOURCE_SHA"));
             payload["agent_cursor"] = json!({"enabled": (self.enabled)(args)});
             payload["cursor"] = self.cursor.saved();
+            if cfg!(target_os = "linux") {
+                payload["cursor"]["card"] = json!(control_settings::card_enabled());
+            }
         }
         ToolResult::text(message).with_structured(payload)
     }
@@ -184,10 +194,12 @@ impl Settings {
             .transpose()?;
         walk_defaults::check_config_args(args, self.limits)?;
         image_defaults::check_config_args(args)?;
+        control_settings::check_config_args(args)?;
         let mut saved = Vec::new();
         let mut immediate = Vec::new();
         self.cursor.apply(args, &mut saved, &mut immediate)?;
         saved.extend(image_defaults::apply_config_args(args)?);
+        let reservation = control_settings::apply_config_args(args)?;
         immediate.extend(walk_defaults::apply_config_args(args, self.limits)?);
         let mut parts = Vec::new();
         if !saved.is_empty() {
@@ -195,6 +207,12 @@ impl Settings {
         }
         if !immediate.is_empty() {
             parts.push(format!("{} (applies now)", immediate.join(", ")));
+        }
+        if !reservation.is_empty() {
+            parts.push(format!(
+                "{} (applies to the next window reservation)",
+                reservation.join(", ")
+            ));
         }
         if let Some(dim) = dimension {
             if let Some((sessions, id)) = session {

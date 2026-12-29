@@ -802,10 +802,32 @@ impl<O: Os> Session<O> {
                     return Ok(result);
                 }
                 Body::Read(input) => {
-                    crate::clipboard::read(d.clipboard.clone().unwrap(), input).await
+                    match crate::clipboard::routed(
+                        d.session_clipboard.as_ref(),
+                        self.id(),
+                        name,
+                        cmd.source.wire(),
+                        input.clipboard,
+                    )
+                    .await
+                    {
+                        Some(result) => result,
+                        None => crate::clipboard::read(d.clipboard.clone().unwrap(), input).await,
+                    }
                 }
                 Body::Write(input) => {
-                    crate::clipboard::write(d.clipboard.clone().unwrap(), input).await
+                    match crate::clipboard::routed(
+                        d.session_clipboard.as_ref(),
+                        self.id(),
+                        name,
+                        cmd.source.wire(),
+                        input.clipboard,
+                    )
+                    .await
+                    {
+                        Some(result) => result,
+                        None => crate::clipboard::write(d.clipboard.clone().unwrap(), input).await,
+                    }
                 }
                 Body::Perceive(input, binding) => {
                     d.perception

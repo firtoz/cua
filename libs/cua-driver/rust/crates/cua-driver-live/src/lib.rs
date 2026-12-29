@@ -1296,6 +1296,7 @@ async fn close(camera: &mut Option<Camera>) {
 /// `computer` for `cua-driver mcp --pid`, or the packed desktop surface. The
 /// target is bound before `open` compiles policy and starts the runtime.
 pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -> Result<()> {
+    crate::sdk_adapter::require_supported_profile()?;
     let target = match grant.pid {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),
@@ -1304,7 +1305,7 @@ pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, grant.pid.is_some()))
+    rt.block_on(session(driver, grant))
 }
 
 fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
@@ -1323,7 +1324,27 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
     (live, viewer)
 }
 
-async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
+// These entry points construct their own inventory outside the registry.
+// A provider may forbid an aggregate even when some of its actions exist.
+fn surface_refusal(
+    surface: Surface,
+    refusal: impl Fn(&str) -> Option<&'static str>,
+) -> Option<&'static str> {
+    match surface {
+        Surface::Live(Grant { pid: None, .. }) => refusal("computer").or_else(|| refusal("apps")),
+        Surface::Live(Grant { pid: Some(_), .. }) => refusal("computer"),
+        Surface::Tools { .. } | Surface::Cli => None,
+    }
+}
+
+async fn session(mut driver: Driver, grant: Grant) -> Result<()> {
+    let scoped = grant.pid.is_some();
+    if let Some(code) = surface_refusal(Surface::Live(grant), |name| {
+        driver.sdk.local_public_tool_refusal(name)
+    }) {
+        driver.sdk.shutdown().await?;
+        bail!("{code}: provider does not support this MCP surface");
+    }
     // The desktop surface routes browser and unlisted registry calls
     // through the same transport session.
     let desktop = if scoped {
@@ -1352,6 +1373,13 @@ where
 {
     use cua_driver_core::daemon::DaemonResponse;
     use direct::Registry;
+    if let Some(code) =
+        surface_refusal(surface, |name| sdk.driver().local_public_tool_refusal(name))
+    {
+        let message = format!("{code}: provider does not support this MCP surface");
+        lanes::send(&mut writer, &DaemonResponse::err(message.clone(), -32602)).await?;
+        bail!("{message}");
+    }
     let grant = match surface {
         Surface::Live(grant) => grant,
         Surface::Tools { .. } | Surface::Cli => Grant::default(),
@@ -1408,6 +1436,31 @@ fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_and_single_process_surfaces_respect_provider_restrictions() {
+        for surface in [Surface::Cli, Surface::Tools { text_only: false }] {
+            assert_eq!(surface_refusal(surface, |_| panic!("registry route")), None);
+        }
+        for foreground in [false, true] {
+            for pid in [None, Some(1)] {
+                let surface = Surface::Live(Grant {
+                    pid,
+                    foreground,
+                    ..Grant::default()
+                });
+                assert_eq!(surface_refusal(surface, |_| None), None);
+                assert_eq!(
+                    surface_refusal(surface, |name| (name == "computer").then_some("restricted")),
+                    Some("restricted")
+                );
+                assert_eq!(
+                    surface_refusal(surface, |name| (name == "apps").then_some("restricted")),
+                    pid.is_none().then_some("restricted")
+                );
+            }
+        }
+    }
 
     #[test]
     fn only_physical_hovers_without_a_following_wait_need_a_dwell() {

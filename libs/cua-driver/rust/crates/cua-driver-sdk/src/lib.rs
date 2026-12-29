@@ -327,6 +327,16 @@ impl CuaDriver {
         Some(self.local_runtime()?.is_known_tool(name))
     }
 
+    /// Rust-only restriction for transport adapters with a directly owned
+    /// runtime. This is never a permission grant or a live capability check.
+    #[doc(hidden)]
+    pub fn local_public_tool_refusal(&self, name: &str) -> Option<&'static str> {
+        match self.local_runtime() {
+            Some(runtime) => runtime.public_tool_refusal(name),
+            None => Some("runtime_unavailable"),
+        }
+    }
+
     /// Daemon-host seam for its permission gate: while awaiting, every tool
     /// route refuses with `permissions_pending` before dispatch. Only an
     /// embedded runtime has a gate; other backends ignore it.

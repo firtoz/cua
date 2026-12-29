@@ -164,8 +164,10 @@ Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="set_config--linux--cursor-card"></span>`cursor.card` | `"on" \| "off" \| "default"` |  | Card with Take over and Stop task beside a reserved window on KWin. on (default). off: no card; Ctrl+Alt+Esc still takes over, and a paused or blocked window keeps its card. Applies to the next reservation. |
 | <span id="set_config--linux--get_window_state-max_depth"></span>`get_window_state.max_depth` | `integer` |  | Saved get_window_state depth cap for reads that omit max_depth and pass no query or full_output: 1 or more, or 0 to clear it and use no depth cap. A max_depth passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once. Minimum: 0. |
 | <span id="set_config--linux--get_window_state-max_elements"></span>`get_window_state.max_elements` | `integer` |  | Saved get_window_state node budget for reads that omit max_elements and pass no query or full_output: 1 to 5000 (the full_output budget), or 0 to clear it and use 250. A max_elements passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once. Range: 0 to 5000. |
+| <span id="set_config--linux--window_sharing"></span>`window_sharing` | `"shared" \| "exclusive" \| "default"` |  | Reserved windows on KWin. shared (default): the user keeps clicking and typing in the window; the agent waits while they do. exclusive: the user's clicks and keys are blocked until they take over. Applies to the next reservation. |
 
 </Tab>
 <Tab value="Windows">

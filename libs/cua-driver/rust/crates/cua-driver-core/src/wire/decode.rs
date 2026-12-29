@@ -293,6 +293,7 @@ impl Call {
             desktop_scope,
             desktop_frame: desktop_scope || args["coordinate_frame"] == "desktop",
             capture_id: text("capture_id"),
+            admitted_image: None,
         }
     }
 }

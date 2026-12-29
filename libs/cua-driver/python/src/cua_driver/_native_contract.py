@@ -2309,19 +2309,87 @@ class _UniffiFfiConverterTypeClickInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeClickButton.write(value.button, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.count, buf)
 
+
+
+
+
+
+class ClipboardScope(enum.Enum):
+
+    AGENT = 0
+
+    USER = 1
+
+
+
+class _UniffiFfiConverterTypeClipboardScope(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return ClipboardScope.AGENT
+        if variant == 2:
+            return ClipboardScope.USER
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == ClipboardScope.AGENT:
+            return
+        if value == ClipboardScope.USER:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == ClipboardScope.AGENT:
+            buf.write_i32(1)
+        if value == ClipboardScope.USER:
+            buf.write_i32(2)
+
+
+
+class _UniffiFfiConverterOptionalTypeClipboardScope(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeClipboardScope.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeClipboardScope.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeClipboardScope.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class ClipboardReadInput:
-    def __init__(self, *, include_text:bool, session:typing.Optional[str]):
+    def __init__(self, *, include_text:bool, clipboard:typing.Optional[ClipboardScope], session:typing.Optional[str]):
         self.include_text = include_text
+        self.clipboard = clipboard
         self.session = session
 
 
 
 
     def __str__(self):
-        return "ClipboardReadInput(include_text={}, session={})".format(self.include_text, self.session)
+        return "ClipboardReadInput(include_text={}, clipboard={}, session={})".format(self.include_text, self.clipboard, self.session)
     def __eq__(self, other):
         if self.include_text != other.include_text:
+            return False
+        if self.clipboard != other.clipboard:
             return False
         if self.session != other.session:
             return False
@@ -2332,17 +2400,20 @@ class _UniffiFfiConverterTypeClipboardReadInput(_UniffiConverterRustBuffer):
     def read(buf):
         return ClipboardReadInput(
             include_text=_UniffiFfiConverterBoolean.read(buf),
+            clipboard=_UniffiFfiConverterOptionalTypeClipboardScope.read(buf),
             session=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
     def check_lower(value):
         _UniffiFfiConverterBoolean.check_lower(value.include_text)
+        _UniffiFfiConverterOptionalTypeClipboardScope.check_lower(value.clipboard)
         _UniffiFfiConverterOptionalString.check_lower(value.session)
 
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterBoolean.write(value.include_text, buf)
+        _UniffiFfiConverterOptionalTypeClipboardScope.write(value.clipboard, buf)
         _UniffiFfiConverterOptionalString.write(value.session, buf)
 
 class _UniffiFfiConverterSequenceString(_UniffiConverterRustBuffer):
@@ -2424,23 +2495,26 @@ class _UniffiFfiConverterTypeClipboardReadOutput(_UniffiConverterRustBuffer):
 
 @dataclass
 class ClipboardWriteInput:
-    def __init__(self, *, text:typing.Optional[str], image_path:typing.Optional[str], file_path:typing.Optional[str], session:typing.Optional[str]):
+    def __init__(self, *, text:typing.Optional[str], image_path:typing.Optional[str], file_path:typing.Optional[str], clipboard:typing.Optional[ClipboardScope], session:typing.Optional[str]):
         self.text = text
         self.image_path = image_path
         self.file_path = file_path
+        self.clipboard = clipboard
         self.session = session
 
 
 
 
     def __str__(self):
-        return "ClipboardWriteInput(text={}, image_path={}, file_path={}, session={})".format(self.text, self.image_path, self.file_path, self.session)
+        return "ClipboardWriteInput(text={}, image_path={}, file_path={}, clipboard={}, session={})".format(self.text, self.image_path, self.file_path, self.clipboard, self.session)
     def __eq__(self, other):
         if self.text != other.text:
             return False
         if self.image_path != other.image_path:
             return False
         if self.file_path != other.file_path:
+            return False
+        if self.clipboard != other.clipboard:
             return False
         if self.session != other.session:
             return False
@@ -2453,6 +2527,7 @@ class _UniffiFfiConverterTypeClipboardWriteInput(_UniffiConverterRustBuffer):
             text=_UniffiFfiConverterOptionalString.read(buf),
             image_path=_UniffiFfiConverterOptionalString.read(buf),
             file_path=_UniffiFfiConverterOptionalString.read(buf),
+            clipboard=_UniffiFfiConverterOptionalTypeClipboardScope.read(buf),
             session=_UniffiFfiConverterOptionalString.read(buf),
         )
 
@@ -2461,6 +2536,7 @@ class _UniffiFfiConverterTypeClipboardWriteInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.text)
         _UniffiFfiConverterOptionalString.check_lower(value.image_path)
         _UniffiFfiConverterOptionalString.check_lower(value.file_path)
+        _UniffiFfiConverterOptionalTypeClipboardScope.check_lower(value.clipboard)
         _UniffiFfiConverterOptionalString.check_lower(value.session)
 
     @staticmethod
@@ -2468,6 +2544,7 @@ class _UniffiFfiConverterTypeClipboardWriteInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.text, buf)
         _UniffiFfiConverterOptionalString.write(value.image_path, buf)
         _UniffiFfiConverterOptionalString.write(value.file_path, buf)
+        _UniffiFfiConverterOptionalTypeClipboardScope.write(value.clipboard, buf)
         _UniffiFfiConverterOptionalString.write(value.session, buf)
 
 @dataclass
@@ -7167,6 +7244,7 @@ __all__ = [
     "ClickPosition",
     "InputDeliveryMode",
     "ClickButton",
+    "ClipboardScope",
     "DesktopMetadata",
     "SessionLifecycleState",
     "SessionClientKindOutput",
