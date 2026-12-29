@@ -664,6 +664,18 @@ fn bind_window(
     args: &mut Value,
     inherited: &mut Option<Window>,
 ) -> Option<Window> {
+    // A controlled plan has one target. Restating only the pid must
+    // neither drop its window id nor retarget any following step.
+    // Keep explicit fields for the whole-plan mismatch check.
+    if registry.get_def("window_control").is_some() {
+        let target = (*inherited)?;
+        let fields = args.as_object_mut().expect("object");
+        fields.entry("pid").or_insert(json!(target.pid));
+        if let Some(id) = target.window_id {
+            fields.entry("window_id").or_insert(json!(id));
+        }
+        return Window::named_by(args);
+    }
     if args.get("pid").is_some() {
         *inherited = Window::named_by(args).or(*inherited);
         return Window::named_by(args);

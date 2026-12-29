@@ -288,6 +288,41 @@ async fn a_decimal_string_window_id_in_a_step_addresses_the_exact_window() {
 }
 
 #[tokio::test]
+async fn controlled_steps_keep_the_entire_target_and_refuse_redirection_before_input() {
+    let mut harness = Harness::new();
+    let registry = Arc::get_mut(&mut harness.registry).unwrap();
+    let mut control = registry.get_def("click").unwrap().clone();
+    control.name = "window_control".into();
+    registry.register_handler(control, |_| async {
+        panic!("no authority changes in a batch")
+    });
+    let args = json!({
+        "pid":44, "window_id":7, "session":"drawing",
+        "steps":[{"press_key":{"pid":44,"key":"A"}}, {"type_text":{"text":"B"}}],
+        "observe":true
+    });
+    let mut redirected = args.clone();
+    redirected["steps"][1]["type_text"]["window_id"] = json!(8);
+    let refusal = harness.run(redirected).await;
+    assert_eq!(refusal.is_error, Some(true), "{}", text(&refusal));
+    let mut desktop = args.clone();
+    desktop["steps"][1] = json!({"click":{"scope":"desktop","x":1150,"y":242}});
+    let refusal = harness.run(desktop).await;
+    assert_eq!(refusal.is_error, Some(true), "{}", text(&refusal));
+    assert_eq!(harness.hits("press_key"), 0);
+    assert_eq!(harness.hits("type_text"), 0);
+    assert_eq!(harness.hits("click"), 0);
+    assert_eq!(harness.hits("get_window_state"), 0);
+    let result = harness.run(args).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    for tool in ["press_key", "type_text", "get_window_state"] {
+        let sent = harness.last(tool);
+        assert_eq!(sent["pid"], 44);
+        assert_eq!(sent["window_id"], 7);
+    }
+}
+
+#[tokio::test]
 async fn runs_steps_in_order_and_reports_each() {
     let harness = Harness::new();
     let result = harness
