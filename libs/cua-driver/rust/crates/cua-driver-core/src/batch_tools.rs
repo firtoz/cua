@@ -26,6 +26,8 @@ use crate::{
     wire::ToolDef,
 };
 
+pub(crate) mod controlled;
+
 /// Public name of the batch tool.
 pub const RUN_STEPS_TOOL: &str = "run_steps";
 
@@ -193,6 +195,7 @@ struct Step {
 }
 
 pub(crate) struct Plan {
+    image: Option<controlled::WindowImage>,
     steps: Vec<Step>,
     delay: Duration,
     /// The batch's own `pid` and `window_id`.
@@ -278,7 +281,13 @@ impl Plan {
             .map(|fields| parse_observe(registry, fields, has_window, session))
             .transpose()
             .map_err(|message| batch_error(format!("observe: {message}")))?;
+        let image = if registry.get_def("window_control").is_some() {
+            controlled::check(args, &mut steps, observe.as_ref())?
+        } else {
+            None
+        };
         Ok(Self {
+            image,
             steps,
             delay: Duration::from_millis(delay_ms),
             window,
@@ -287,7 +296,25 @@ impl Plan {
         })
     }
 
-    pub(crate) async fn run(self, registry: &Session<impl Os>) -> Batch {
+    pub(crate) async fn run(self, registry: &Session<impl Os>) -> Result<Batch, ToolResult> {
+        let Some(image) = self.image.clone() else {
+            return Ok(self.execute(registry).await);
+        };
+        let captures = &registry.snapshots.captures;
+        let owner = captures
+            .session_binding(Some(registry.id()))
+            .map_err(|e| ToolResult::error(e.to_string()))?;
+        captures
+            .with_batch_image(image.id, &owner, image.target, self.execute(registry))
+            .await
+            .map_err(|e| {
+                ToolResult::error(e.to_string()).with_structured(json!({
+                    "ok":false, "code":e.wire_code(), "executed":0
+                }))
+            })
+    }
+
+    async fn execute(self, registry: &Session<impl Os>) -> Batch {
         let total = self.steps.len();
         let started = Instant::now();
         let mut reports = Vec::with_capacity(total);

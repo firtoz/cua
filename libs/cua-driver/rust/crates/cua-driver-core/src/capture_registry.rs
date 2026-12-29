@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
+// Never inherited by spawned tasks or another connection. Cancelling the
+// scoped future drops the reservation and removes the spent capture.
+tokio::task_local!(static ACTIVE_BATCH: Uuid);
+
 pub(crate) const DEFAULT_MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 /// How many recently expired or evicted ids the registry remembers, so a late
@@ -604,6 +608,8 @@ impl fmt::Debug for StoredPng {
 #[derive(Clone)]
 struct StoredCapture {
     id: CaptureId,
+    // An opaque in-memory reservation, never supplied by the caller.
+    batch: Option<Uuid>,
     png: Arc<StoredPng>,
     target: CaptureTarget,
     encoded_dimensions: EncodedScreenshotDimensions,
@@ -788,6 +794,7 @@ impl CaptureService {
         };
         let capture = StoredCapture {
             id,
+            batch: None,
             png,
             target: registration.target,
             encoded_dimensions: registration.encoded_dimensions,
@@ -835,6 +842,38 @@ impl CaptureService {
         let mut inner = self.lock_inner();
         self.resolve_locked(&mut inner, id, binding, now)
             .map(|capture| PerceptionCapture(capture.clone()))
+    }
+
+    /// Spend one image on one prevalidated batch. Other calls see it as
+    /// spent immediately. Keep it in the registry so every step still checks
+    /// the original expiry, generation, target, transform and live frame.
+    pub(crate) async fn with_batch_image<R>(
+        &self,
+        id: CaptureId,
+        owner: &CaptureBinding,
+        target: CaptureTarget,
+        run: impl std::future::Future<Output = R>,
+    ) -> Result<R, CaptureLookupError> {
+        struct Spent<'a>(&'a CaptureService, CaptureId);
+        impl Drop for Spent<'_> {
+            fn drop(&mut self) {
+                self.0.lock_inner().remove(self.1);
+            }
+        }
+        let batch = Uuid::new_v4();
+        {
+            let mut inner = self.lock_inner();
+            let capture = self.resolve_locked(&mut inner, id, owner, self.clock.now())?;
+            if capture.target != target {
+                return Err(CaptureLookupError::TargetMismatch);
+            }
+            if capture.batch.is_some() {
+                return Err(CaptureLookupError::Unknown);
+            }
+            inner.captures.get_mut(&id).unwrap().batch = Some(batch);
+        }
+        let _spent = Spent(self, id);
+        Ok(ACTIVE_BATCH.scope(batch, run).await)
     }
 
     pub fn admit_action(
@@ -893,7 +932,7 @@ impl CaptureService {
             native_action_dimensions: capture.native_action_dimensions,
             png: Arc::clone(&capture.png),
         };
-        if consume {
+        if consume && capture.batch.is_none() {
             inner.remove(request.capture_id);
         }
         Ok(admission)
@@ -939,6 +978,14 @@ impl CaptureService {
                 CaptureLookupError::Unknown
             }
         })?;
+        if let Some(batch) = capture.batch {
+            if ACTIVE_BATCH
+                .try_with(|active| *active != batch)
+                .unwrap_or(true)
+            {
+                return Err(CaptureLookupError::Unknown);
+            }
+        }
         if capture.binding != *binding {
             return Err(CaptureLookupError::GenerationMismatch);
         }
@@ -1779,6 +1826,100 @@ mod tests {
             admission.native_action_dimensions,
             NativeActionDimensions::new(4, 6).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_batch_spends_one_capture_and_does_not_lend_it_to_concurrent_work() {
+        let (service, clock) = clocked(config(3, 10_000));
+        let service = Arc::new(service);
+        let owner = service.binding("session-a", 1).unwrap();
+        let foreign = service.binding("session-b", 1).unwrap();
+        let id = publish_sample(&service, &owner, WINDOW, 0);
+        let request = || action_request(id, owner.clone(), WINDOW, (2, 2));
+        assert_eq!(
+            service
+                .with_batch_image(id, &foreign, WINDOW, async {})
+                .await,
+            Err(CaptureLookupError::GenerationMismatch)
+        );
+        assert_eq!(
+            service
+                .with_batch_image(id, &owner, DESKTOP, async {})
+                .await,
+            Err(CaptureLookupError::TargetMismatch)
+        );
+        service
+            .with_batch_image(id, &owner, WINDOW, async {
+                service.admit_action(request()).unwrap();
+                let other = service.clone();
+                let peer = owner.clone();
+                tokio::spawn(async move {
+                    assert_eq!(
+                        other.read_for_perception(id, &peer).unwrap_err(),
+                        CaptureLookupError::Unknown
+                    );
+                    assert!(other
+                        .admit_action(action_request(id, peer, WINDOW, (2, 2)))
+                        .is_err());
+                })
+                .await
+                .unwrap();
+                assert!(service
+                    .admit_action(action_request(id, foreign, WINDOW, (2, 2)))
+                    .is_err());
+                assert!(service
+                    .admit_action(action_request(id, owner.clone(), DESKTOP, (2, 2)))
+                    .is_err());
+                assert!(service
+                    .admit_action(action_request(id, owner.clone(), WINDOW, (3, 2)))
+                    .is_err());
+                assert!(service
+                    .admit_action_with(request(), true, &[(2.0, 1.0)])
+                    .is_err());
+                service.admit_action(request()).unwrap();
+                clock.advance(Duration::from_secs(10));
+                assert_eq!(
+                    service.admit_action(request()).unwrap_err(),
+                    CaptureLookupError::Expired.into()
+                );
+            })
+            .await
+            .unwrap();
+        assert!(service.admit_action(request()).is_err());
+    }
+
+    #[tokio::test]
+    async fn completion_cancellation_and_retirement_all_consume_a_reserved_frame() {
+        let (service, _) = clocked(config(3, 10_000));
+        let owner = service.binding("a", 1).unwrap();
+        for cancel in [true, false] {
+            let id = publish_sample(&service, &owner, WINDOW, 0);
+            let task = service.with_batch_image(id, &owner, WINDOW, async {
+                service
+                    .admit_action(action_request(id, owner.clone(), WINDOW, (2, 2)))
+                    .unwrap();
+                if cancel {
+                    std::future::pending::<()>().await;
+                }
+            });
+            if cancel {
+                let mut task = Box::pin(task);
+                assert!(futures_util::poll!(&mut task).is_pending());
+            } else {
+                task.await.unwrap();
+            }
+            assert!(service.read_for_perception(id, &owner).is_err());
+        }
+        let id = publish_sample(&service, &owner, WINDOW, 0);
+        service
+            .with_batch_image(id, &owner, WINDOW, async {
+                service.retire_session(&owner);
+                assert!(service
+                    .admit_action(action_request(id, owner.clone(), WINDOW, (2, 2)))
+                    .is_err());
+            })
+            .await
+            .unwrap();
     }
 
     #[test]

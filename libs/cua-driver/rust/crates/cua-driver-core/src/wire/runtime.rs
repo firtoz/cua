@@ -203,7 +203,11 @@ impl Services {
         ] {
             self.contract(name)
         }
-        self.describe(crate::batch_tools::def());
+        let mut batch = crate::batch_tools::def();
+        if self.get_def("window_control").is_some() {
+            crate::batch_tools::controlled::describe(&mut batch);
+        }
+        self.describe(batch);
     }
     pub fn register_perception_tool(&mut self, client: impl Into<PerceptionClientHandle>) {
         self.contract("parse_visual_regions");
