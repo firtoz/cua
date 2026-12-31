@@ -83,8 +83,13 @@ impl CaptureBinding {
         token: u64,
         pid: Option<u32>,
     ) -> anyhow::Result<()> {
+        let current = window_identity(snapshot, token, pid)?;
         anyhow::ensure!(
-            self.identity == window_identity(snapshot, token, pid)?,
+            self.identity["title"] == current["title"],
+            "kwin_capture_stale: window title changed, as can happen on the first edit or save. Inspect a fresh screenshot before continuing and skip delivered steps"
+        );
+        anyhow::ensure!(
+            self.identity == current,
             "kwin_capture_stale: native identity, geometry, visibility or scale changed"
         );
         let control = control_observation(snapshot, token, pid)?;
@@ -119,6 +124,19 @@ mod paired_observation_tests {
             control: control_observation(&state, 7, Some(41)).unwrap(),
         };
         (state, bound)
+    }
+
+    #[test]
+    fn a_first_edit_requires_a_new_image_without_disclosing_the_title() {
+        let (mut state, bound) = sample();
+        state["windows"][0]["title"] = json!("notes *");
+        let refusal = bound
+            .check_snapshot(&state, 7, Some(41))
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("kwin_capture_stale: window title changed"));
+        assert!(refusal.contains("fresh screenshot"));
+        assert!(!refusal.contains("notes"));
     }
 
     #[test]

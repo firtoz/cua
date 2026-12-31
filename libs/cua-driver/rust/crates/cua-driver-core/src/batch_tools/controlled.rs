@@ -25,7 +25,13 @@ pub(crate) fn describe(tool: &mut ToolDef) {
         "type":"string", "minLength":1,
         "description":"One fresh get_window_state screenshot for all pixel steps. Use its window pixels. The batch spends this ID once, even on interruption. Observe again for a new batch."
     });
-    tool.description = "Run 1–64 actions on one controlled window in order. Set pid, window_id and session once. For clicks, hover, scrolling and drags in the same view, give capture_id once at the top. A drag path includes press and release, e.g. [[20,50],[40,30],[65,55]]. Stop and observe again if the layout changes. Stops on the first failure. Delivery alone does not prove application effect. Ask for observe:{\"include_screenshot\":true} to see the result and obtain the next image.".into();
+    tool.description = "Run 1–64 actions on one controlled window. Set pid, window_id and session once. \
+        Use one top-level capture_id for pixel steps in the same view. End the batch after the first edit, \
+        a save or any title or layout change. Use observe:{\"include_screenshot\":true} to check the \
+        result and get the next capture_id. Group later strokes in one call, e.g. \
+        [{\"click\":{\"x\":5,\"y\":8}},{\"drag\":{\"path\":[[20,50],[40,30],[65,55]]}}]. \
+        Each path includes press and release. Stops at the first failure. Inspect the result before \
+        continuing and never replay delivered steps.".into();
 }
 
 fn check_target(batch: &Value, fields: &Map<String, Value>) -> Result<(), String> {
@@ -35,6 +41,7 @@ fn check_target(batch: &Value, fields: &Map<String, Value>) -> Result<(), String
         }
     }
     if fields.contains_key("target")
+        || fields.contains_key("display_id")
         || fields.get("scope").is_some_and(|s| s != "window")
         || fields
             .get("delivery_mode")
@@ -142,6 +149,7 @@ mod tests {
             json!({"window_id":8}),
             json!({"session":"beta"}),
             json!({"target":{"kind":"window","pid":50,"window_id":7}}),
+            json!({"display_id":"primary"}),
             json!({"delivery_mode":"foreground"}),
             json!({"coordinate_frame":"desktop"}),
             json!({"scope":"desktop"}),
