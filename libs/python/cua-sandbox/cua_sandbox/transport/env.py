@@ -29,6 +29,7 @@ from cua_sandbox._sdk import (
     millis,
     native,
 )
+from cua_sandbox._teardown import run_all
 from cua_sandbox.transport.base import Transport, convert_screenshot
 
 if TYPE_CHECKING:
@@ -252,31 +253,31 @@ class EnvTransport(Transport):
         #: By id() of the TunnelInfo, which is kept too: an id is reused after it.
         self._forwards: Dict[int, tuple[TunnelInfo, Any]] = {}
         self._connected = False
+        self._closed = False
 
     # ── lifecycle ────────────────────────────────────────────────────────
 
     async def connect(self) -> None:
         # Daemon-agnostic: connecting never probes the guest.
         self._connected = True
+        self._closed = False
 
     async def disconnect(self) -> None:
         self._connected = False
-        for process in list(self._processes.values()):
-            try:
-                await process.detach()
-            except Exception:  # noqa: BLE001 - best effort on teardown
-                pass
-        self._processes.clear()
-        for _info, forward in list(self._forwards.values()):
-            try:
-                await forward.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self._forwards.clear()
+        self._closed = True  # a probe still running must not connect the fallback
+        processes, self._processes = self._processes, {}
+        forwards, self._forwards = self._forwards, {}
+        delegate, self._delegate = self._delegate, None
         self._client = None
-        if self._delegate is not None:
-            delegate, self._delegate = self._delegate, None
-            await delegate.disconnect()
+
+        async def close_forwards() -> None:
+            await run_all(
+                [process.detach for process in processes.values()]
+                + [forward.close for _info, forward in forwards.values()],
+                on_error=lambda error: logger.debug("Teardown step failed: %s", error),
+            )
+
+        await run_all([close_forwards, *([delegate.disconnect] if delegate else [])])
 
     @property
     def url(self) -> Optional[str]:
@@ -324,6 +325,7 @@ class EnvTransport(Transport):
                     booting = is_env_not_available(error)
                     if not booting and not isinstance(error, SpacesdNotAvailable):
                         raise
+                    self._require_open()
                     if booting and time.monotonic() < deadline:
                         await asyncio.sleep(delay)
                         delay = min(delay * 2, 5.0)
@@ -335,9 +337,16 @@ class EnvTransport(Transport):
                             type(self._fallback).__name__,
                         )
                         await self._fallback.connect()
+                        if self._closed:
+                            await self._fallback.disconnect()
+                        self._require_open()
                         self._delegate = self._fallback
                         return None
                     raise SpacesdNotAvailable(str(error)) from error
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("the sandbox was disconnected")
 
     async def _require_env(self, action: str) -> Any:
         client = await self._env_or_fallback()
@@ -363,6 +372,26 @@ class EnvTransport(Transport):
             return json.loads(await client.call_json(action, json.dumps(params)))
         raise NotImplementedError(f"cua-spacesd has no mapping for action {action!r}")
 
+    async def _read_bytes(
+        self, path: str, offset: int = 0, length: Optional[int] = None
+    ) -> Optional[bytes]:
+        """``send("read_bytes")`` without its base64, which the SDK does not need and
+        which holds up the event loop for a large file. ``None`` when the fallback
+        drives the sandbox: it only has ``send``."""
+        client = await self._env_or_fallback()
+        if client is None:
+            return None
+        return await self._download(client, path, offset, length)
+
+    async def _write_bytes(self, path: str, content: bytes) -> bool:
+        """``send("write_bytes")`` without its base64; ``False``, with nothing written,
+        when the fallback drives the sandbox."""
+        client = await self._env_or_fallback()
+        if client is None:
+            return False
+        await client.upload(path, content, None)
+        return True
+
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
         client = await self._env_or_fallback()
         if client is None:
@@ -378,7 +407,7 @@ class EnvTransport(Transport):
         data = bytes(shot.image)
         if fmt in ("jpeg", "jpg") and not data.startswith(b"\xff\xd8\xff"):
             # A driver that only encodes PNG still honours the requested format.
-            data = convert_screenshot(data, "jpeg", quality)
+            data = await asyncio.to_thread(convert_screenshot, data, "jpeg", quality)
         return data
 
     async def get_screen_size(self) -> Dict[str, int]:
@@ -481,8 +510,7 @@ class EnvTransport(Transport):
         json_body: Any = None,
         headers: Any = None,
     ) -> Any:
-        if self._native_sandbox is None:
-            raise NotImplementedError("this sandbox exposes no named services")
+        service = await self.native_service(name)
         import httpx
 
         body = None if json_body is None else json.dumps(json_body).encode()
@@ -490,9 +518,7 @@ class EnvTransport(Transport):
         if json_body is not None and not any(k.lower() == "content-type" for k, _ in pairs):
             pairs.append(("content-type", "application/json"))
         header_list = [native().HttpHeader(name=str(k), value=str(v)) for k, v in pairs]
-        response = await self._native_sandbox.service(name).request(
-            method, path, body, None, header_list or None
-        )
+        response = await service.request(method, path, body, None, header_list or None)
         return httpx.Response(
             response.status,
             headers=[(h.name, h.value) for h in response.headers],
@@ -530,6 +556,10 @@ class EnvTransport(Transport):
         if self._native_sandbox is None:
             raise NotImplementedError("EnvTransport without a sandbox handle cannot forward ports")
         forward = await self._native_sandbox.forward(sandbox_port)
+        if self._closed:
+            # disconnect() ran meanwhile, and closed only the forwards it knew.
+            await forward.close()
+        self._require_open()
         return self._track_forward(forward, sandbox_port)
 
     def _track_forward(self, forward: Any, sandbox_port: int) -> "TunnelInfo":
@@ -597,6 +627,9 @@ class EnvTransport(Transport):
                 pty=n.PtySize(cols=cols, rows=rows),
             )
         )
+        if self._closed:
+            await process.detach()
+        self._require_open()
         pid = int(process.pid())
         self._processes[pid] = process
         return {"pid": pid, "cols": cols, "rows": rows}
@@ -816,9 +849,13 @@ class EnvTransport(Transport):
     async def _do_read_bytes(
         self, client: Any, path: str, offset: int = 0, length: Optional[int] = None, **_: Any
     ) -> Dict[str, str]:
+        data = await self._download(client, path, offset, length)
+        return {"content_b64": base64.b64encode(data).decode("ascii")}
+
+    @staticmethod
+    async def _download(client: Any, path: str, offset: int, length: Optional[int]) -> bytes:
         data = bytes(await client.download(path))
-        end = None if length is None else offset + length
-        return {"content_b64": base64.b64encode(data[offset:end]).decode("ascii")}
+        return data[offset : None if length is None else offset + length]
 
     async def _do_write_bytes(self, client: Any, path: str, content_b64: str, **_: Any) -> dict:
         await client.upload(path, base64.b64decode(content_b64), None)

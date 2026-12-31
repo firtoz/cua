@@ -53,7 +53,7 @@ impl<B: Os> Bound for Session<B> {
     async fn invoke(&self, name: &str, args: Value, pixels: Pixels, view: bool) -> ToolResult {
         let mut args = args;
         cua_driver_contract::window_id::normalize_window_id_args(&mut args);
-        self.dispatch_call(name, args, pixels, view, false).await
+        self.dispatch_call(name, args, pixels, view, None).await
     }
 }
 impl<B: Os> Session<B> {
@@ -63,7 +63,7 @@ impl<B: Os> Session<B> {
         args: Value,
         pixels: Pixels,
         view: bool,
-        step: bool,
+        step_explicit_window: Option<bool>,
     ) -> ToolResult {
         let wait = match crate::desktop_state::Dispatch::current().action_wait(name, &args) {
             Ok(w) => w,
@@ -73,7 +73,7 @@ impl<B: Os> Session<B> {
         let pid = args["pid"].as_u64();
         let work = Box::pin(async {
             let call = crate::post_action_wait::scope(wait, async {
-                self.run_command(name, args, pixels, view, step)
+                self.run_command(name, args, pixels, view, step_explicit_window)
                     .await
                     .unwrap_or_else(|e| e)
             });
@@ -134,8 +134,19 @@ impl<B: Os> Session<B> {
     }
     /// Batch arguments have already passed alias, scalar and schema checks.
     /// Resolve the live target only when its step is about to run.
-    pub(crate) fn run_step<'a>(&'a self, name: &'a str, args: Value) -> BoxFuture<'a, ToolResult> {
-        Box::pin(self.dispatch_call(name, args, Pixels::Screenshot, false, true))
+    pub(crate) fn run_step<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+        explicit_window_id: bool,
+    ) -> BoxFuture<'a, ToolResult> {
+        Box::pin(self.dispatch_call(
+            name,
+            args,
+            Pixels::Screenshot,
+            false,
+            Some(explicit_window_id),
+        ))
     }
     async fn run_command(
         &self,
@@ -143,13 +154,21 @@ impl<B: Os> Session<B> {
         mut args: Value,
         pixels: Pixels,
         view: bool,
-        step: bool,
+        step_explicit_window: Option<bool>,
     ) -> Result<ToolResult, ToolResult> {
+        let step = step_explicit_window.is_some();
         let d = &self.driver.services;
         if let Some(policy) = &d.runtime_policy {
             if let Some(result) = policy.admit(name, &args).await {
                 return Err(result.into());
             }
+        }
+        if let Some(policy) = self
+            .exclusions
+            .as_ref()
+            .filter(|_| !matches!(name, "stop_recording" | "screen_lock"))
+        {
+            policy.verify()?;
         }
         let def = d
             .get_def(name)
@@ -186,6 +205,14 @@ impl<B: Os> Session<B> {
                 "cannot target the authorization process",
             ));
         }
+        if let Some(policy) = &self.exclusions {
+            let pid = args["pid"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|&id| id != 0);
+            let window = args["window_id"].as_u64().filter(|&id| id != 0);
+            policy.admit_recipient(&self.os, pid, window)?;
+        }
         let mut call = Call::decode(
             &args,
             Some(self.id()),
@@ -193,15 +220,29 @@ impl<B: Os> Session<B> {
             PromptInput::for_mode(self.mode),
             pixels,
         );
+        if B::PLATFORM == cua_driver_contract::Platform::Macos
+            && matches!(operation, Some(Operation::TypeText | Operation::PressKey))
+            && args.get("locked_input") == Some(&Value::Bool(true))
+        {
+            call.explicit_window_id = step_explicit_window.unwrap_or_else(|| {
+                args.get("window_id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|window| window > 0)
+            });
+        }
         // A desktop point can disambiguate the target window. Map it before
         // hit-testing. Window points need the resolved id to select a frame.
-        let map = |args: &mut Value, call: &mut Call| {
-            self.snapshots
-                .frames
-                .map(name, args, self.id(), &self.snapshots.captures, call)
-        };
+        let frames = &self.snapshots.frames;
+        let captures = &self.snapshots.captures;
         if call.desktop_frame {
-            map(&mut args, &mut call)?;
+            let live = match operation {
+                Some(op) => {
+                    call.desktop_input_frame(&self.os, op, frames.frame(&args, true))
+                        .await?
+                }
+                None => None,
+            };
+            frames.map(name, &mut args, live, captures, &mut call)?;
         }
         use crate::wire::Operation::*;
         let candidate = match (operation, B::TARGETS) {
@@ -223,7 +264,7 @@ impl<B: Os> Session<B> {
             _ => None,
         };
         if !call.desktop_frame {
-            map(&mut args, &mut call)?;
+            frames.map(name, &mut args, None, captures, &mut call)?;
         }
         let decode = || {
             let body = if let Some(op) = operation {
@@ -235,6 +276,14 @@ impl<B: Os> Session<B> {
                     &self.snapshots.frames,
                 )?)
             } else if d.host.contains_key(name) {
+                if matches!(name, "get_window_state" | "get_desktop_state")
+                    && args.get("capture_filter").is_some()
+                {
+                    return Err(crate::CaptureFilter::unavailable(
+                        "The registered handler cannot enforce a capture filter",
+                    )
+                    .into());
+                }
                 let browser = match name {
                     "browser_prepare"
                         if args.pointer("/strategy/kind").and_then(Value::as_str)
@@ -250,6 +299,14 @@ impl<B: Os> Session<B> {
                 Body::Host(call.clone(), browser)
             } else {
                 match name {
+                    "active_context" => Body::ActiveContext,
+                    "browser_window_tabs" => Body::BrowserTabs(
+                        crate::browser::tabs::Command::Read(parse_typed_projection(name, &args)?),
+                    ),
+                    "select_browser_tab" => Body::BrowserTabs(
+                        crate::browser::tabs::Command::Select(parse_typed_projection(name, &args)?),
+                    ),
+                    "screen_lock" => Body::ScreenLock(parse_typed_projection(name, &args)?),
                     "clipboard_read" => Body::Read(parse_typed_projection(name, &args)?),
                     "clipboard_write" => Body::Write(parse_typed_projection(name, &args)?),
                     "get_config" | "set_config" => Body::Config(name == "get_config"),
@@ -287,10 +344,12 @@ impl<B: Os> Session<B> {
                     _ => return Err(ToolResult::error("Unsupported operation")),
                 }
             };
+            let mut target = Target::from_args(&args);
+            target.prompt = body.prompt();
             Ok(Command {
                 name: name.into(),
                 body,
-                target: Target::from_args(&args),
+                target,
                 prompts_os_permission: name == "check_permissions" && args["prompt"] == true,
                 expected_ui_tree_revision: crate::ui_tree_revision::parse(name, &args)
                     .map_err(Box::new)
@@ -386,7 +445,12 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{action_record::RequestedDelivery, lanes, screen_lock::LockScope, wire::Operation};
+    use crate::{
+        action_record::RequestedDelivery,
+        lanes,
+        screen_lock::{admit, LockScope, LockState},
+        wire::Operation,
+    };
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -429,6 +493,59 @@ mod tests {
         assert_eq!(
             *probes.lock().unwrap(),
             ["lock", "prompt", "lock", "prompt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_state_tools_probe_lock_with_capture_scope() {
+        let mut wire = Wire::new();
+        wire.mode = crate::restrictions::PermissionMode::Standard;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_probe = Arc::clone(&seen);
+        wire.lock_probe = Some(Arc::new(move |&scope| {
+            seen_probe.lock().unwrap().push(scope);
+            admit(scope, &LockState::Unknown("probe stalled".into()), None)
+                .map_err(crate::os::Refusal::from)
+        }));
+        for op in [
+            Operation::Window,
+            Operation::Desktop,
+            Operation::WindowReport,
+            Operation::Scroll,
+        ] {
+            wire.register_handler(
+                op.definition(cua_driver_contract::Platform::Macos),
+                |_| async { ToolResult::text("ok") },
+            );
+        }
+
+        for (name, args) in [
+            ("get_window_state", json!({"pid": 42, "window_id": 7})),
+            ("get_desktop_state", json!({})),
+            ("debug_window_info", json!({"pid": 42})),
+        ] {
+            let result = wire.invoke(name, args).await;
+            assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
+        }
+        let scroll = wire
+            .invoke(
+                "scroll",
+                json!({"pid": 42, "window_id": 7, "direction": "down"}),
+            )
+            .await;
+        assert_eq!(scroll.is_error, Some(true));
+        let structured = scroll.structured_content.unwrap();
+        assert_eq!(structured["code"], "foreground_unavailable");
+        assert_ne!(structured["code"], "screen_locked");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                LockScope::Capture,
+                LockScope::Capture,
+                LockScope::Capture,
+                LockScope::TargetBoundInput,
+            ]
         );
     }
 

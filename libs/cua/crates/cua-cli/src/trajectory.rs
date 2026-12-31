@@ -33,7 +33,7 @@ pub fn new_session(machine: &str) -> Result<PathBuf, CuaError> {
     let dir = root()
         .join(sanitize(machine))
         .join(util::timestamp("%Y%m%d-%H%M%S"));
-    std::fs::create_dir_all(&dir).map_err(internal)?;
+    cua_home::create_private_dirs(&dir).map_err(internal)?;
     Ok(dir)
 }
 
@@ -84,19 +84,33 @@ fn next_turn(session: &Path) -> u32 {
         + 1
 }
 
-/// Records one turn.
+/// Creates the next turn's directory. Two commands of one session can run at
+/// the same time: the one that finds the number taken goes on to the next.
+fn create_turn(session: &Path) -> std::io::Result<(String, PathBuf)> {
+    cua_home::create_private_dirs(session)?;
+    let mut n = next_turn(session);
+    loop {
+        let name = format!("turn_{n:03}");
+        let dir = session.join(&name);
+        match cua_home::create_new_private_dir(&dir) {
+            Ok(()) => return Ok((name, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Records one turn, for the owner only: it holds the screen and the text
+/// typed.
 pub fn record_turn(
     session: &Path,
     action_type: &str,
     params: serde_json::Value,
     screenshot: Option<&[u8]>,
 ) -> Result<PathBuf, CuaError> {
-    let n = next_turn(session);
-    let name = format!("turn_{n:03}");
-    let dir = session.join(&name);
-    std::fs::create_dir_all(&dir).map_err(internal)?;
+    let (name, dir) = create_turn(session).map_err(internal)?;
     if let Some(png) = screenshot {
-        std::fs::write(dir.join("screenshot.png"), png).map_err(internal)?;
+        util::write_private(&dir.join("screenshot.png"), png)?;
     }
     let mut action = serde_json::json!({ "type": action_type });
     if let (Some(a), serde_json::Value::Object(p)) = (action.as_object_mut(), params) {
@@ -122,11 +136,10 @@ pub fn record_turn(
             }],
         },
     });
-    std::fs::write(
-        dir.join(format!("{name}_agent_response.json")),
-        serde_json::to_vec_pretty(&v)?,
-    )
-    .map_err(internal)?;
+    util::write_private(
+        &dir.join(format!("{name}_agent_response.json")),
+        &serde_json::to_vec_pretty(&v)?,
+    )?;
     Ok(dir)
 }
 
@@ -525,9 +538,9 @@ enum Stop {
 /// `cua trajectory stop`.
 pub async fn cmd_stop() -> Result<i32, CuaError> {
     match stop_server().await? {
-        Stop::NoServer => eprintln!("No file server is running."),
-        Stop::Stale => eprintln!("Server was not running (stale state file removed)."),
-        Stop::Stopped(pid) => eprintln!("Stopped file server (pid {pid})."),
+        Stop::NoServer => crate::errln!("No file server is running."),
+        Stop::Stale => crate::errln!("Server was not running (stale state file removed)."),
+        Stop::Stopped(pid) => crate::errln!("Stopped file server (pid {pid})."),
     }
     Ok(0)
 }
@@ -981,18 +994,19 @@ pub fn cmd_clean(
     if let Some(m) = machine.as_deref() {
         validate_machine(m)?;
     }
+    // Before anything is listed: a negative age would match every session, the
+    // newest ones too.
+    if older_than.is_some_and(|days| days < 0) {
+        return Err(CuaError::InvalidArgument(
+            "--older-than must be 0 or more days".into(),
+        ));
+    }
     let mut sessions = list(machine.as_deref());
     if sessions.is_empty() {
         line(out, "No trajectory sessions to clean.");
         return Ok(0);
     }
     if let Some(days) = older_than {
-        // A negative age would match every session, the newest ones too.
-        if days < 0 {
-            return Err(CuaError::InvalidArgument(
-                "--older-than must be 0 or more days".into(),
-            ));
-        }
         // Nothing is older than an age the calendar cannot hold.
         let cutoff = chrono::Duration::try_days(days)
             .and_then(|age| chrono::Local::now().naive_local().checked_sub_signed(age));
@@ -1003,9 +1017,9 @@ pub fn cmd_clean(
         return Ok(0);
     }
     if !yes {
-        eprintln!("Will delete {} session(s):", sessions.len());
+        crate::errln!("Will delete {} session(s):", sessions.len());
         for s in &sessions {
-            eprintln!("  {}/{} ({} turns)", s.machine, s.session, s.turns);
+            crate::errln!("  {}/{} ({} turns)", s.machine, s.session, s.turns);
         }
         if !util::confirm("Continue?", false) {
             line(out, "Cancelled.");
@@ -1018,7 +1032,7 @@ pub fn cmd_clean(
         match std::fs::remove_dir_all(&p) {
             Ok(()) => n += 1,
             Err(e) => {
-                eprintln!("Could not delete {}/{}: {e}", s.machine, s.session);
+                crate::errln!("Could not delete {}/{}: {e}", s.machine, s.session);
                 failed += 1;
             }
         }
@@ -1057,6 +1071,76 @@ mod tests {
         {
             let t = String::from_utf8_lossy(&o.stdout);
             assert!(t.contains("No errors detected"), "{t}");
+        }
+    }
+
+    /// Commands of one session that run at once each keep their own turn.
+    #[test]
+    fn turns_recorded_at_once_do_not_overwrite_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        let session = d.path().join("20260101-000000");
+        const EACH: usize = 20;
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (session, start) = (&session, &start);
+                s.spawn(move || {
+                    start.wait();
+                    for i in 0..EACH {
+                        let shot = format!("{t}-{i}");
+                        let dir = record_turn(
+                            session,
+                            "click",
+                            serde_json::json!({}),
+                            Some(shot.as_bytes()),
+                        )
+                        .unwrap();
+                        let kept = std::fs::read_to_string(dir.join("screenshot.png")).unwrap();
+                        assert_eq!(kept, shot);
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&session).unwrap().count(), 8 * EACH);
+    }
+
+    #[test]
+    fn an_impossible_age_deletes_nothing() {
+        let _env = util::test_env::isolated();
+        let s = new_session("box").unwrap();
+        record_turn(&s, "click", serde_json::json!({}), None).unwrap();
+        for machine in [None, Some("empty".to_string())] {
+            for days in [-1, i64::MIN] {
+                let e = cmd_clean(Some(days), machine.clone(), true, &mut Vec::new()).unwrap_err();
+                assert!(matches!(e, CuaError::InvalidArgument(_)), "{days}: {e}");
+                assert!(s.is_dir(), "{days}");
+            }
+        }
+        // Nothing is that old; a session of today is not a day old either.
+        for days in [i64::MAX, 1_000_000_000, 1] {
+            let code = cmd_clean(Some(days), None, true, &mut Vec::new()).unwrap();
+            assert_eq!(code, 0, "{days}");
+            assert!(s.is_dir(), "{days}");
+        }
+    }
+
+    /// The screen and what was typed on it are nobody else's to read.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_turn_is_the_owners_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = util::test_env::isolated();
+        let session = new_session("box").unwrap();
+        let typed = serde_json::json!({"text": "hunter2"});
+        let turn = record_turn(&session, "type", typed, Some(b"png")).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for dir in [&root(), &root().join("box"), &session, &turn] {
+            assert_eq!(mode(dir), 0o700, "{}", dir.display());
+        }
+        let files: Vec<_> = std::fs::read_dir(&turn).unwrap().flatten().collect();
+        assert_eq!(files.len(), 2);
+        for f in files {
+            assert_eq!(mode(&f.path()), 0o600, "{}", f.path().display());
         }
     }
 

@@ -29,9 +29,17 @@ pub(crate) use covering::{
     is_visible_window, same_app_surface_over_in, same_app_surface_over_targeted, window_covering,
     Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
 };
+#[cfg(test)]
 pub(crate) use services::{
-    is_description_indicator_shaped, is_indicator_shaped, is_open_save_panel, panel_key_recipient,
-    window_sharing_indicator_ids, window_sharing_indicator_ids_in, PanelRoute,
+    has_cached_panel_negative_for_test, has_cached_panel_service_windows_for_test,
+    seed_panel_negative_for_test, seed_panel_service_windows_for_test,
+};
+pub(crate) use services::{
+    invalidate_panel_negative_cache, invalidate_panel_negative_for_pid,
+    invalidate_panel_negative_window, is_description_indicator_shaped, is_indicator_shaped,
+    is_open_save_panel_within, panel_key_recipient, prewarm_panel_service_cache,
+    prewarm_panel_service_for_pid, window_sharing_indicator_ids, window_sharing_indicator_ids_in,
+    PanelRoute,
 };
 
 use crate::input::skylight::SpaceQuery;
@@ -97,6 +105,17 @@ pub(crate) struct WindowDescription {
     pub(crate) is_on_screen: bool,
     /// `kCGWindowAlpha`: 0 is fully transparent.
     pub(crate) alpha: f64,
+}
+
+impl WindowDescription {
+    /// Whether this is an invisible helper such as the one UserNotificationCenter
+    /// keeps next to its alerts: fully transparent and too small for any alert.
+    /// Either one alone does not count (an alert may be fading in).
+    pub(crate) fn is_invisible_helper(&self) -> bool {
+        self.alpha <= 0.0
+            && self.bounds.width < MIN_MODAL_PANEL_EDGE_PT
+            && self.bounds.height < MIN_MODAL_PANEL_EDGE_PT
+    }
 }
 
 /// An opaque window on screen, for tests.
@@ -214,6 +233,28 @@ fn read_list_raw(on_screen_only: bool) -> Option<Vec<WindowDescription>> {
     parse_list(unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) })
 }
 
+/// A fresh, complete WindowServer snapshot. Filtered pixels must never use
+/// the best-effort list (which skips malformed rows) or a cached snapshot.
+pub(crate) fn visible_surfaces(include_desktop: bool) -> Option<Vec<WindowDescription>> {
+    let mut options = kCGWindowListOptionOnScreenOnly;
+    if !include_desktop {
+        options |= kCGWindowListExcludeDesktopElements;
+    }
+    // SAFETY: a successful Copy returns an owned array of window dictionaries.
+    let raw = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
+    if raw.is_null() {
+        return None;
+    }
+    let rows: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw as _) };
+    rows.iter()
+        .map(|item| {
+            let window = parse(*item)?;
+            let row = dictionary(*item)?;
+            (has_finite_bounds(&row) && window.pid > 0 && window.window_id != 0).then_some(window)
+        })
+        .collect()
+}
+
 fn read_all_list() -> Option<Vec<WindowDescription>> {
     let _ = cache::ensure_window_description_observers();
     let cache_fence = cache::window_description_cache_fence();
@@ -252,26 +293,83 @@ fn read_ids(ids: impl IntoIterator<Item = u32>) -> Option<Vec<WindowDescription>
     parse_list(unsafe { CGWindowListCreateDescriptionFromArray(request.as_concrete_TypeRef()) })
 }
 
+/// The dictionary keys a window is parsed with, kept because creating a
+/// CFString costs more than the lookup it is for, and each window needs twelve.
+struct WindowKeys {
+    number: CFString,
+    owner_pid: CFString,
+    owner_name: CFString,
+    name: CFString,
+    bounds: CFString,
+    layer: CFString,
+    is_on_screen: CFString,
+    alpha: CFString,
+    /// X, Y, width and height within `bounds`.
+    edges: [CFString; 4],
+}
+
+thread_local! {
+    static WINDOW_KEYS: WindowKeys = {
+        use core_graphics::window as cg;
+        // SAFETY: the constants are CFStrings that live as long as the process.
+        // The get rule takes a reference of our own on each.
+        unsafe {
+            WindowKeys {
+                number: CFString::wrap_under_get_rule(cg::kCGWindowNumber),
+                owner_pid: CFString::wrap_under_get_rule(cg::kCGWindowOwnerPID),
+                owner_name: CFString::wrap_under_get_rule(cg::kCGWindowOwnerName),
+                name: CFString::wrap_under_get_rule(cg::kCGWindowName),
+                bounds: CFString::wrap_under_get_rule(cg::kCGWindowBounds),
+                layer: CFString::wrap_under_get_rule(cg::kCGWindowLayer),
+                is_on_screen: CFString::wrap_under_get_rule(cg::kCGWindowIsOnscreen),
+                alpha: CFString::wrap_under_get_rule(cg::kCGWindowAlpha),
+                edges: ["X", "Y", "Width", "Height"].map(CFString::from_static_string),
+            }
+        }
+    };
+}
+
 /// Parse one window's dictionary. An absent or mistyped value reads as zero,
 /// false or empty.
 fn parse(item: CFTypeRef) -> Option<WindowDescription> {
     let row = dictionary(item)?;
-    let bounds = value(&row, "kCGWindowBounds").and_then(dictionary);
-    let edge = |key| bounds.as_ref().map_or(0.0, |bounds| real(bounds, key));
-    Some(WindowDescription {
-        window_id: integer(&row, "kCGWindowNumber") as u32,
-        pid: integer(&row, "kCGWindowOwnerPID") as i32,
-        app_name: text(&row, "kCGWindowOwnerName"),
-        title: text(&row, "kCGWindowName"),
-        bounds: WindowBounds {
-            x: edge("X"),
-            y: edge("Y"),
-            width: edge("Width"),
-            height: edge("Height"),
-        },
-        layer: integer(&row, "kCGWindowLayer") as i32,
-        is_on_screen: cast::<CFBoolean>(&row, "kCGWindowIsOnscreen").is_some_and(bool::from),
-        alpha: real(&row, "kCGWindowAlpha"),
+    WINDOW_KEYS.with(|keys| {
+        let bounds = value(&row, &keys.bounds).and_then(dictionary);
+        let [x, y, width, height] = keys
+            .edges
+            .each_ref()
+            .map(|key| bounds.as_ref().map_or(0.0, |bounds| real(bounds, key)));
+        Some(WindowDescription {
+            window_id: integer(&row, &keys.number) as u32,
+            pid: integer(&row, &keys.owner_pid) as i32,
+            app_name: text(&row, &keys.owner_name),
+            title: text(&row, &keys.name),
+            bounds: WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer: integer(&row, &keys.layer) as i32,
+            is_on_screen: cast::<CFBoolean>(&row, &keys.is_on_screen).is_some_and(bool::from),
+            alpha: real(&row, &keys.alpha),
+        })
+    })
+}
+
+/// Whether every edge of the window's bounds is there as a finite number,
+/// where [`parse`] would read a bad one as zero.
+fn has_finite_bounds(row: &Row) -> bool {
+    WINDOW_KEYS.with(|keys| {
+        value(row, &keys.bounds)
+            .and_then(dictionary)
+            .is_some_and(|bounds| {
+                keys.edges.iter().all(|key| {
+                    cast::<CFNumber>(&bounds, key)
+                        .and_then(|number| number.to_f64())
+                        .is_some_and(f64::is_finite)
+                })
+            })
     })
 }
 
@@ -282,32 +380,31 @@ fn dictionary(item: CFTypeRef) -> Option<Row> {
         .then(|| unsafe { Row::wrap_under_get_rule(item as _) })
 }
 
-fn value(row: &Row, key: &str) -> Option<CFTypeRef> {
-    let key = CFString::new(key);
+fn value(row: &Row, key: &CFString) -> Option<CFTypeRef> {
     row.find(key.as_concrete_TypeRef() as *const c_void)
         .map(|value| *value)
         .filter(|value| !value.is_null())
 }
 
-fn cast<T: core_foundation::ConcreteCFType>(row: &Row, key: &str) -> Option<T> {
+fn cast<T: core_foundation::ConcreteCFType>(row: &Row, key: &CFString) -> Option<T> {
     unsafe { core_foundation::base::CFType::wrap_under_get_rule(value(row, key)?) }
         .downcast_into::<T>()
 }
 
-fn integer(row: &Row, key: &str) -> i64 {
+fn integer(row: &Row, key: &CFString) -> i64 {
     cast::<CFNumber>(row, key)
         .and_then(|number| number.to_i64())
         .unwrap_or(0)
 }
 
-fn real(row: &Row, key: &str) -> f64 {
+fn real(row: &Row, key: &CFString) -> f64 {
     cast::<CFNumber>(row, key)
         .and_then(|number| number.to_f64())
         .filter(|number| number.is_finite())
         .unwrap_or(0.0)
 }
 
-fn text(row: &Row, key: &str) -> String {
+fn text(row: &Row, key: &CFString) -> String {
     cast::<CFString>(row, key)
         .map(|text| crate::ax::bindings::lossy_string(&text))
         .unwrap_or_default()
@@ -395,6 +492,7 @@ fn clear_on_screen_cache_slot(cache: &Mutex<OnScreenCache>) {
 /// snapshot.
 pub(crate) fn clear_on_screen_cache() {
     clear_on_screen_cache_slot(&ON_SCREEN_CACHE);
+    services::invalidate_panel_service_windows_cache();
 }
 
 fn current_on_screen_fence_with_generations(
@@ -446,6 +544,8 @@ struct OnScreenSnapshot {
     descriptions: Arc<[WindowDescription]>,
     snap: cua_driver_core::desktop_state::DesktopSnapshot,
     is_null: bool,
+    /// When the scan behind this snapshot started.
+    started_at: Instant,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,6 +575,7 @@ fn finish_on_screen_scan_with(
                 descriptions,
                 snap,
                 is_null: false,
+                started_at,
             }
         }
         None => {
@@ -483,6 +584,7 @@ fn finish_on_screen_scan_with(
                 descriptions: Arc::from([]),
                 snap,
                 is_null: true,
+                started_at,
             }
         }
     }
@@ -773,17 +875,44 @@ pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
     on_screen_descriptions_shared_inner().descriptions
 }
 
-/// Like [`on_screen_descriptions_shared`], returning [`Bounded::TimedOut`] when
-/// `deadline` is reached before starting a scan or while waiting on an
-/// in-flight leader.
-pub(crate) fn on_screen_descriptions_shared_within(
+/// Like [`on_screen_descriptions_shared`], from a scan that started at or
+/// after `not_before`, returning [`Bounded::TimedOut`] when `deadline` is
+/// reached before starting a scan or while waiting on an in-flight leader.
+///
+/// A caller that needs the window list as it is after some step (for example
+/// after cropping a staged display frame) must not be answered by an in-flight
+/// scan that started earlier. Such a scan is waited out and a new one is
+/// joined or started; that one always starts after the earlier scan ended,
+/// so at most one extra scan is needed.
+pub(crate) fn on_screen_descriptions_since_within(
+    not_before: Instant,
     deadline: Option<Instant>,
 ) -> crate::event_cache::Bounded<Arc<[WindowDescription]>> {
-    match on_screen_descriptions_shared_inner_within(deadline) {
-        crate::event_cache::Bounded::Ready(snapshot) => {
-            crate::event_cache::Bounded::Ready(snapshot.descriptions)
+    first_scan_since(
+        not_before,
+        || match on_screen_descriptions_shared_inner_within(deadline) {
+            crate::event_cache::Bounded::Ready(snapshot) => {
+                crate::event_cache::Bounded::Ready((snapshot.started_at, snapshot.descriptions))
+            }
+            crate::event_cache::Bounded::TimedOut => crate::event_cache::Bounded::TimedOut,
+        },
+    )
+}
+
+/// The first `scan` result whose scan started at or after `not_before`.
+/// `scan` is responsible for honoring its deadline.
+fn first_scan_since<T>(
+    not_before: Instant,
+    mut scan: impl FnMut() -> crate::event_cache::Bounded<(Instant, T)>,
+) -> crate::event_cache::Bounded<T> {
+    loop {
+        match scan() {
+            crate::event_cache::Bounded::Ready((started_at, value)) if started_at >= not_before => {
+                return crate::event_cache::Bounded::Ready(value);
+            }
+            crate::event_cache::Bounded::Ready(_) => continue,
+            crate::event_cache::Bounded::TimedOut => return crate::event_cache::Bounded::TimedOut,
         }
-        crate::event_cache::Bounded::TimedOut => crate::event_cache::Bounded::TimedOut,
     }
 }
 
@@ -1016,7 +1145,7 @@ pub(crate) fn pid_has_on_screen_window(pid: i32) -> bool {
     has_listed_on_screen_window(&on_screen_descriptions(), pid)
 }
 
-fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool {
+pub(crate) fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool {
     windows.iter().any(|window| {
         window.pid == pid
             && window.is_on_screen
@@ -1252,29 +1381,22 @@ fn menu_window_ids_in(windows: &[WindowDescription], pid: i32) -> Option<Vec<u32
 /// How many menu windows of `pid` are on screen that were not in `before`;
 /// `None` when unknown.
 pub(crate) fn new_menu_windows(pid: i32, before: &[u32]) -> Option<usize> {
-    menu_window_ids(pid).map(|ids| ids.iter().filter(|id| !before.contains(id)).count())
+    new_menu_windows_within(pid, before, None)
 }
 
-/// `Some(true)` once no menu window of `pid` outside `before` is on screen
-/// (within 400 ms), `Some(false)` when one still is, `None` when
-/// that could not be read.
-pub(crate) fn wait_for_new_menus_closed(pid: i32, before: &[u32]) -> Option<bool> {
-    poll_until_no_menu(|| new_menu_windows(pid, before), Duration::from_millis(400))
-}
-
-fn poll_until_no_menu(
-    mut open_menus: impl FnMut() -> Option<usize>,
-    timeout: Duration,
-) -> Option<bool> {
-    let poll = Duration::from_millis(40);
-    let deadline = Instant::now() + timeout;
-    desktop()
-        .poll(deadline, poll, || match open_menus() {
-            Some(0) => Some(Some(true)),
-            Some(_) => None,
-            None => Some(None),
-        })
-        .unwrap_or(Some(false))
+/// Don't wait past the action's deadline for another reader's window scan.
+pub(crate) fn new_menu_windows_within(
+    pid: i32,
+    before: &[u32],
+    deadline: Option<Instant>,
+) -> Option<usize> {
+    let crate::event_cache::Bounded::Ready(scan) =
+        on_screen_descriptions_shared_inner_within(deadline)
+    else {
+        return None;
+    };
+    let menus = menu_window_ids_in(&scan.descriptions, pid)?;
+    Some(menus.iter().filter(|id| !before.contains(id)).count())
 }
 
 #[cfg(test)]
@@ -1334,6 +1456,14 @@ mod tests {
         // UserNotificationCenter's invisible helper: layer 8, alpha 0, 4×4, untitled.
         let helper = window(MODAL_PANEL_LAYER, 0.0, 4.0, 4.0, "");
         assert!(!LayerFilter::ZeroAndModalPanels.admits(&helper));
+        assert!(helper.is_invisible_helper());
+        for shown in [
+            window(MODAL_PANEL_LAYER, 0.0, 420.0, 180.0, ""),
+            window(MODAL_PANEL_LAYER, 0.0, 420.0, 4.0, ""),
+            window(MODAL_PANEL_LAYER, 0.01, 4.0, 4.0, ""),
+        ] {
+            assert!(!shown.is_invisible_helper(), "{shown:?}");
+        }
         // Each condition alone excludes a layer-8 window.
         assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
             MODAL_PANEL_LAYER,
@@ -1388,11 +1518,11 @@ mod tests {
         ]);
         let bounds = unsafe { CFDictionary::wrap_under_get_rule(bounds.as_concrete_TypeRef()) };
 
-        assert_eq!(real(&bounds, "X"), 12.5);
-        assert_eq!(real(&bounds, "Y"), 0.0);
-        assert_eq!(real(&bounds, "Width"), 0.0);
-        assert_eq!(real(&bounds, "Height"), 0.0);
-        assert_eq!(real(&bounds, "Missing"), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("X")), 12.5);
+        assert_eq!(real(&bounds, &CFString::new("Y")), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("Width")), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("Height")), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("Missing")), 0.0);
     }
 
     fn window(window_id: u32, pid: i32, app_name: &str) -> WindowInfo {
@@ -1454,19 +1584,6 @@ mod tests {
         assert_eq!(
             windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
             [194]
-        );
-    }
-
-    #[test]
-    fn menu_close_polling_keeps_an_unreadable_window_list_unknown() {
-        let timeout = Duration::from_millis(100);
-        assert_eq!(poll_until_no_menu(|| Some(0), timeout), Some(true));
-        assert_eq!(poll_until_no_menu(|| None, timeout), None);
-        assert_eq!(poll_until_no_menu(|| Some(1), timeout), Some(false));
-        let mut reads = [Some(1), Some(0)].into_iter();
-        assert_eq!(
-            poll_until_no_menu(|| reads.next().flatten(), timeout),
-            Some(true)
         );
     }
 
@@ -1560,6 +1677,210 @@ mod tests {
         ];
         assert_eq!(menu_window_ids_in(&windows, 42), Some(vec![11]));
         assert_eq!(menu_window_ids_in(&windows, 7), Some(vec![]));
+    }
+
+    type Pairs = Vec<(CFString, core_foundation::base::CFType)>;
+
+    /// A window as WindowServer describes it, under freshly made keys, with
+    /// the keys the parser leaves alone.
+    fn described_pairs() -> Pairs {
+        let bounds = CFDictionary::from_CFType_pairs(&edge_pairs());
+        vec![
+            (
+                CFString::new("kCGWindowNumber"),
+                CFNumber::from(7i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerPID"),
+                CFNumber::from(42i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerName"),
+                CFString::new("Café").as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowName"),
+                CFString::new("Plan – draft").as_CFType(),
+            ),
+            (CFString::new("kCGWindowBounds"), bounds.as_CFType()),
+            (
+                CFString::new("kCGWindowLayer"),
+                CFNumber::from(-3i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowIsOnscreen"),
+                CFBoolean::true_value().as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowAlpha"),
+                CFNumber::from(0.5).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowMemoryUsage"),
+                CFNumber::from(2288i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowSharingState"),
+                CFNumber::from(1i64).as_CFType(),
+            ),
+        ]
+    }
+
+    fn edge_pairs() -> Pairs {
+        [
+            ("X", -1440.5),
+            ("Y", 25.0),
+            ("Width", 1280.0),
+            ("Height", 800.0),
+        ]
+        .map(|(key, edge)| (CFString::new(key), CFNumber::from(edge).as_CFType()))
+        .into()
+    }
+
+    fn described() -> WindowDescription {
+        WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: "Café".into(),
+            title: "Plan – draft".into(),
+            bounds: WindowBounds {
+                x: -1440.5,
+                y: 25.0,
+                width: 1280.0,
+                height: 800.0,
+            },
+            layer: -3,
+            is_on_screen: true,
+            alpha: 0.5,
+        }
+    }
+
+    /// What `field` reads as when the window does not say.
+    fn without(field: &str) -> WindowDescription {
+        let mut window = described();
+        match field {
+            "kCGWindowNumber" => window.window_id = 0,
+            "kCGWindowOwnerPID" => window.pid = 0,
+            "kCGWindowOwnerName" => window.app_name.clear(),
+            "kCGWindowName" => window.title.clear(),
+            "kCGWindowBounds" => {
+                window.bounds = WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                }
+            }
+            "kCGWindowLayer" => window.layer = 0,
+            "kCGWindowIsOnscreen" => window.is_on_screen = false,
+            "kCGWindowAlpha" => window.alpha = 0.0,
+            "X" => window.bounds.x = 0.0,
+            "Y" => window.bounds.y = 0.0,
+            "Width" => window.bounds.width = 0.0,
+            "Height" => window.bounds.height = 0.0,
+            _ => {}
+        }
+        window
+    }
+
+    /// `pairs` with each value in turn missing, null and of another type.
+    fn spoiled(pairs: &Pairs) -> Vec<(String, Pairs)> {
+        let null = unsafe {
+            core_foundation::base::CFType::wrap_under_get_rule(core_foundation::base::kCFNull as _)
+        };
+        let mistyped = CFArray::<CFString>::from_CFTypes(&[]).as_CFType();
+        let mut out = Vec::new();
+        for at in 0..pairs.len() {
+            let field = pairs[at].0.to_string();
+            let mut missing = pairs.clone();
+            missing.remove(at);
+            out.push((field.clone(), missing));
+            for bad in [&null, &mistyped] {
+                let mut replaced = pairs.clone();
+                replaced[at].1 = bad.clone();
+                out.push((field.clone(), replaced));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_window_reads_every_field_and_defaults_each_bad_one_alone() {
+        let whole = CFDictionary::from_CFType_pairs(&described_pairs());
+        assert_eq!(parse(whole.as_CFTypeRef()), Some(described()));
+        assert!(has_finite_bounds(
+            &dictionary(whole.as_CFTypeRef()).unwrap()
+        ));
+
+        for (field, pairs) in spoiled(&described_pairs()) {
+            let row = CFDictionary::from_CFType_pairs(&pairs);
+            assert_eq!(parse(row.as_CFTypeRef()), Some(without(&field)), "{field}");
+            assert_eq!(
+                has_finite_bounds(&dictionary(row.as_CFTypeRef()).unwrap()),
+                field != "kCGWindowBounds",
+                "{field}"
+            );
+        }
+
+        let mut bad_edges = spoiled(&edge_pairs());
+        for (at, (field, _)) in edge_pairs().iter().enumerate() {
+            for edge in [f64::NAN, f64::INFINITY] {
+                let mut edges = edge_pairs();
+                edges[at].1 = CFNumber::from(edge).as_CFType();
+                bad_edges.push((field.to_string(), edges));
+            }
+        }
+        for (field, edges) in bad_edges {
+            let mut pairs = described_pairs();
+            pairs[4].1 = CFDictionary::from_CFType_pairs(&edges).as_CFType();
+            let row = CFDictionary::from_CFType_pairs(&pairs);
+            assert_eq!(parse(row.as_CFTypeRef()), Some(without(&field)), "{field}");
+            assert!(
+                !has_finite_bounds(&dictionary(row.as_CFTypeRef()).unwrap()),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_keeps_order_skips_non_windows_and_owns_nothing_after() {
+        use core_foundation::base::CFGetRetainCount;
+
+        assert_eq!(parse_list(std::ptr::null()), None);
+        assert_eq!(parse(std::ptr::null()), None);
+
+        let window = CFDictionary::from_CFType_pairs(&described_pairs());
+        let empty = CFDictionary::<CFString, CFString>::from_CFType_pairs(&[]);
+        let list = |items: &[core_foundation::base::CFType]| {
+            let items = CFArray::from_CFTypes(items);
+            let raw = items.as_concrete_TypeRef();
+            // `parse_list` releases the reference it is given.
+            std::mem::forget(items);
+            parse_list(raw)
+        };
+        assert_eq!(list(&[]), Some(vec![]));
+
+        let blank = WindowDescription {
+            window_id: 0,
+            pid: 0,
+            layer: 0,
+            is_on_screen: false,
+            alpha: 0.0,
+            app_name: String::new(),
+            title: String::new(),
+            ..without("kCGWindowBounds")
+        };
+        let retained = |item: CFTypeRef| unsafe { CFGetRetainCount(item) };
+        let before = retained(window.as_CFTypeRef());
+        for _ in 0..3 {
+            let items = [
+                empty.as_CFType(),
+                CFString::new("not a window").as_CFType(),
+                window.as_CFType(),
+            ];
+            assert_eq!(list(&items), Some(vec![blank.clone(), described()]));
+        }
+        assert_eq!(retained(window.as_CFTypeRef()), before);
     }
 
     #[test]
@@ -2174,6 +2495,38 @@ mod tests {
     }
 
     #[test]
+    fn first_scan_since_skips_scans_that_started_too_early() {
+        use crate::event_cache::Bounded;
+
+        let t0 = Instant::now();
+        let early = t0 - Duration::from_millis(5);
+        let late = t0 + Duration::from_millis(5);
+        let mut scans = vec![
+            Bounded::Ready((late, "fresh")),
+            Bounded::Ready((early, "joined an older scan")),
+        ];
+        assert_eq!(
+            first_scan_since(t0, || scans.pop().unwrap()),
+            Bounded::Ready("fresh")
+        );
+        assert!(scans.is_empty(), "exactly one extra scan");
+
+        let mut calls = 0;
+        assert_eq!(
+            first_scan_since(t0, || {
+                calls += 1;
+                Bounded::Ready((t0, calls))
+            }),
+            Bounded::Ready(1),
+            "a scan that starts exactly at the bound counts"
+        );
+        assert_eq!(
+            first_scan_since::<u32>(t0, || Bounded::TimedOut),
+            Bounded::TimedOut
+        );
+    }
+
+    #[test]
     fn on_screen_descriptions_shared_inner_stays_zero_ttl_while_cache_is_warm() {
         let _serial = WINDOW_CACHE_TEST_LOCK
             .lock()
@@ -2342,7 +2695,10 @@ mod tests {
             Bounded::TimedOut
         );
         assert_eq!(
-            on_screen_descriptions_shared_within(Some(Instant::now() - Duration::from_millis(1))),
+            on_screen_descriptions_since_within(
+                Instant::now(),
+                Some(Instant::now() - Duration::from_millis(1))
+            ),
             Bounded::TimedOut
         );
 

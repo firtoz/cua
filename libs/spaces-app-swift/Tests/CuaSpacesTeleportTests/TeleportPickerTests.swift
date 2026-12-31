@@ -15,11 +15,14 @@ final class FakeTeleportHost: TeleportAppHost, @unchecked Sendable {
     var consents: [TeleportConsent] = []
     var planResult: TeleportPlan?
     var failCatalog = false
+    /// Runs while the catalog is on its way.
+    var duringCatalog: (@MainActor () -> Void)?
     var runError: Error?
 
     init(entries: [TeleportCatalogEntry]) { self.entries = entries }
 
     func catalog() async throws -> [TeleportCatalogEntry] {
+        await duringCatalog?()
         if failCatalog { throw CocoaError(.fileReadNoPermission) }
         return entries
     }
@@ -128,6 +131,25 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         #expect(InstallCuaPrompt.openURL == URL(string: "cua://keyvault"))
     }
 
+    /// An app that cannot move was dropped while the catalog loaded: the
+    /// reason stays on screen, whether or not the catalog arrives.
+    @Test(arguments: [false, true])
+    func theCatalogDoesNotHideWhyADroppedAppCannotMove(_ failCatalog: Bool) async {
+        let host = FakeTeleportHost(entries: [firefox, vscode, safari])
+        host.failCatalog = failCatalog
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        host.duringCatalog = { m.preselect(safari) }
+        await m.load()
+        #expect(m.step == .error)
+        #expect(m.error == "Safari cannot be teleported: no Linux build")
+        host.duringCatalog = nil
+        host.failCatalog = false
+        m.back()
+        // Never an empty picker: a catalog that failed is read again.
+        for _ in 0..<200 where m.step != .pick { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(m.step == .pick && m.entries.count == 3)
+    }
+
     @Test func pickOptionsConsentRunDone() async throws {
         let host = FakeTeleportHost(entries: [firefox, vscode, safari])
         let m = TeleportPickerModel(host: host, spaceName: "Dev")
@@ -156,6 +178,21 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         #expect(m.step == .done)
         #expect(m.report?.launched == true)
         #expect(host.consents == [TeleportConsent(approved: true, acknowledgeSensitive: false)])
+    }
+
+    /// A file was dropped with the app, then "app only" chosen: the core
+    /// refuses a plan that names files it would not send.
+    @Test func aPlanNamesFilesOnlyWhenItSendsThem() async throws {
+        let host = FakeTeleportHost(entries: [vscode])
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        m.setMove(.appOnly)
+        await m.makePlan()
+        #expect(host.planned.last?.1.moves == .appOnly)
+        #expect(host.planned.last?.1.files == [])
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        await m.makePlan()
+        #expect(host.planned.last?.1.files == ["/tmp/note.txt"])
     }
 
     @Test func secretsNeedAcknowledgementAndErrorsGoBack() async throws {

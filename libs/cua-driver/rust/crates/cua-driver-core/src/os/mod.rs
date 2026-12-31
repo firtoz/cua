@@ -42,9 +42,9 @@ pub(crate) use effect::with_foreground;
 pub use effect::{wait_for_effect, AfterRelease, FeedSignal, Signal};
 pub use extra::*;
 pub use native::{
-    AppList, AppNames, DesktopDetail, Display, Distorted, ImageLimits, LaunchBy, Monitor, Monitors,
-    OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, WindowDetail,
-    WindowInput, WindowInventory, WindowRecord, WindowScope,
+    AppList, AppNames, DesktopDetail, Display, DisplayFrame, Distorted, ImageLimits, LaunchBy,
+    Monitor, Monitors, OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated,
+    WindowDetail, WindowInput, WindowInventory, WindowRecord, WindowScope,
 };
 pub use outcome::{notes, Changes, DeliveryOutcome, Did, ElementName, Place};
 pub use permissions::*;
@@ -86,8 +86,14 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn capabilities(&self) -> OsCapabilities;
 
     /// Refuse a process that input may not reach, before anything about the
-    /// target is resolved.
+    /// target is resolved. A [`PromptInput::Decline`] press passes here: its
+    /// control is proven by [`Self::admit_press`] or [`Self::click`].
     fn admit_pid(&self, _pid: u32, _prompt: PromptInput) -> Result<(), Refusal> {
+        Ok(())
+    }
+    /// Prove that a [`PromptInput::Decline`] press declines the prompt it
+    /// would reach, for a backend that knows this before it aims.
+    async fn admit_press(&self, _input: &Input<Self, Click>) -> Result<(), Refusal> {
         Ok(())
     }
 
@@ -95,6 +101,25 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         None
     }
     fn applications(&self) -> AppList;
+    /// Native identities only. Core applies the active session policy before
+    /// ranking candidates or publishing any of their fields.
+    fn preferred_app_candidates(&self) -> Arc<[crate::default_apps::Candidate]> {
+        Arc::default()
+    }
+    /// The same native evidence as default_apps, refreshed for dispatch.
+    /// A cached discovery hint cannot establish today's URL recipient.
+    fn launch_app_candidates(&self) -> Arc<[crate::default_apps::Candidate]> {
+        self.preferred_app_candidates()
+    }
+    /// Dispatch a URL-only request to the authorized association. Platforms
+    /// whose bundle IDs are not launch tokens use their native URL opener.
+    async fn launch_default_browser(
+        &self,
+        launch: Launch,
+        _browser: crate::PreferredApp,
+    ) -> Result<Launched, Refusal> {
+        self.launch(launch).await
+    }
     /// Start what the call names in the background, and wait for its window
     /// as long as its kind of app may take.
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal>;
@@ -106,6 +131,54 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// What else `pid` is called.
     fn app_bundle(&self, _pid: u32) -> AppNames {
         AppNames::default()
+    }
+    /// Native application identities, never document or window titles.
+    fn app_identifiers(&self, pid: u32, _window: Option<u64>) -> Vec<String> {
+        let mut app = self.app_bundle(pid);
+        app.names.extend(app.bundle_id);
+        app.names
+    }
+    /// Look up a window's owner independently of the caller's claimed pid.
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        self.windows(WindowScope {
+            pid: None,
+            on_screen_only: false,
+            wanted: &|_, _| true,
+        })
+        .ok()?
+        .windows
+        .into_iter()
+        .find(|w| w.id.0 == id)?
+        .pid
+        .map(|p| p.0)
+    }
+    /// A packaged application can paint into a separate host process.
+    fn hosted_app(&self, _pid: u32, _window: u64) -> Option<u32> {
+        None
+    }
+    /// Scan only native browser chrome in a verified window. A platform
+    /// without an accessibility provider cannot publish a partial strip.
+    fn browser_tabs(
+        &self,
+        query: &crate::browser::tabs::BrowserQuery<'_>,
+    ) -> Result<crate::browser::tabs::BrowserReport, Refusal> {
+        query.unknown()
+    }
+    /// Read only the active surface. An unsupported desktop has no attributes.
+    fn frontmost(&self) -> crate::active_context::Frontmost {
+        Default::default()
+    }
+    /// Optional, bounded attribute read only after the foreground owner
+    /// has passed the session exclusion policy.
+    fn frontmost_document(&self, _pid: u32, _window: u64) -> Option<String> {
+        None
+    }
+    fn lock_state(&self) -> crate::screen_lock::LockState {
+        if self.screen_locked() {
+            crate::screen_lock::LockState::Locked("screen locked".into())
+        } else {
+            crate::screen_lock::LockState::Unavailable("no lock source".into())
+        }
     }
     /// Put the window, or the app, a call names in front, and leave it there.
     /// Returns once the OS says who is, which need not be the target.
@@ -150,9 +223,24 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn image_limits(&self, _session: Option<&str>) -> ImageLimits {
         ImageLimits::default()
     }
-    /// Capture the primary display. `cap` lets the OS scale the image down as
+    /// Capture the selected monitor or the default desktop. `cap` lets the OS scale the image down as
     /// it takes it.
-    fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal>;
+    fn capture_display(&self, display_id: Option<&str>, cap: u32) -> Result<RawDesktop, Refusal>;
+    /// A backend must explicitly support filtering. Never fall through to
+    /// an unfiltered read on a platform without a complete inventory.
+    fn capture_display_filtered(
+        &self,
+        display_id: Option<&str>,
+        cap: u32,
+        filter: &crate::CaptureFilter,
+    ) -> Result<RawDesktop, Refusal> {
+        if !filter.is_empty() {
+            return Err(crate::CaptureFilter::unavailable(
+                "Filtered display capture is unavailable on this desktop",
+            ));
+        }
+        self.capture_display(display_id, cap)
+    }
     fn display(&self) -> Result<Display, Refusal>;
     /// `None` when nothing in the session says where the pointer is.
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
@@ -186,6 +274,16 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         }
         read
     }
+    /// A filtered read may only return a window-owned surface. Backends
+    /// with a desktop-crop fast path can bypass that path here.
+    fn capture_isolated_window(
+        &self,
+        window: &Self::Window,
+        request: ShotRequest,
+        recorder: &ShotRecorder,
+    ) -> ShotRead {
+        self.capture_window_recording(window, request, recorder)
+    }
     /// What the window system says of the window now, or why it no longer is
     /// the one that was read.
     fn window_facts(&self, window: &Self::Window) -> Result<WindowFacts, Refusal>;
@@ -200,16 +298,12 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     }
     /// Where images that actions may name are kept, if this session has it.
     fn captures(&self) -> Option<&CaptureService>;
-    /// The live action frame in window pixels or primary desktop units.
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal>;
+    /// The live action frame of an exact window in native pixels.
+    fn window_action_size(&self, window: WindowTarget) -> Result<(u32, u32), Refusal>;
     /// A platform with compositor-bound frames can check the live identity
     /// and dimensions against this particular image without recapturing it.
-    fn live_image_size(
-        &self,
-        window: Option<WindowTarget>,
-        _id: &str,
-    ) -> Result<(u32, u32), Refusal> {
-        self.action_size(window)
+    fn live_image_size(&self, window: WindowTarget, _id: &str) -> Result<(u32, u32), Refusal> {
+        self.window_action_size(window)
     }
     /// Whether an image may leave the driver now: the screen can lock after
     /// it was taken.

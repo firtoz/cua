@@ -19,10 +19,12 @@ forks:
   a Dockerfile's other `FROM`) or any registry credentials are refused with a
   `BuildException`: Cua Spaces boot Cua images (VM disks that carry
   cua-spacesd), not OCI root filesystems;
+- a relative `WORKDIR` or `COPY` destination is below the current `WORKDIR`,
+  as in Docker;
 - `COPY` archives are made by the same code as e2b's (`tar_file_stream`),
   "uploaded" to this module, and unpacked in the VM with Docker's rules
-  (a directory source copies its contents; several sources or a destination
-  ending in `/` make the destination a directory);
+  (a directory source copies its contents; several sources, a destination
+  ending in `/` or one that already is a directory make it a directory);
 - there is no layer cache: every build runs all its instructions, so
   `skip_cache` and `force_upload` hold by construction;
 - `cpu_count` and `memory_mb` size the builder VM, and so every sandbox
@@ -539,7 +541,26 @@ def _archive_placements(
     return out
 
 
-async def _copy_step(sb, step: dict, files: Dict[str, bytes], user: Optional[str], log) -> None:
+async def _guest_path(sb, path: str, cwd: Optional[str], user: Optional[str]) -> str:
+    """A step's `path` as an absolute one: relative paths are below the WORKDIR,
+    without one below the directory where the commands of `user` run."""
+    if path.startswith("/") or path == "~" or path.startswith("~/"):
+        return path
+    if cwd is None:
+        cwd = (await sb.commands.run("pwd", user=user, timeout=60)).stdout.rstrip("\n")
+    full = posixpath.normpath(posixpath.join(cwd, path))
+    names_dir = path.endswith("/") or posixpath.basename(path) in ("", ".", "..")
+    return full.rstrip("/") + "/" if names_dir else full
+
+
+async def _copy_step(
+    sb,
+    step: dict,
+    files: Dict[str, bytes],
+    user: Optional[str],
+    log,
+    cwd: Optional[str] = None,
+) -> None:
     args = step["args"]
     src, dest = args[0], args[1]
     owner = (args[2] if len(args) > 2 and args[2] else None) or user
@@ -547,12 +568,23 @@ async def _copy_step(sb, step: dict, files: Dict[str, bytes], user: Optional[str
     data = files.get(step.get("filesHash") or "")
     if data is None:
         raise FileUploadException(f"the files of COPY {src!r} were not uploaded")
+    dest = await _guest_path(sb, dest, cwd, user)
+    if not dest.endswith("/"):
+        test = f"if [ -d {shlex.quote(dest)} ]; then echo dir; fi"
+        if (await sb.commands.run(test, user="root", timeout=60)).stdout.strip() == "dir":
+            dest += "/"
     # The options of chown by target. It follows links by default, and the file a
     # link names is not part of the COPY (it can be a system file, or missing).
     roots: Dict[str, str] = {}
     for member, target, content in _archive_placements(data, dest):
         if member.isdir():
-            await sb.commands.run(f"mkdir -p {shlex.quote(target)}", user="root", timeout=60)
+            made = f"mkdir -p {shlex.quote(target)}"
+            bits = member.mode & 0o7777
+            if mode is None and bits != 0o755 and target != (dest.rstrip("/") or "/"):
+                # As in Docker, a directory that is there already keeps its own mode.
+                quoted = shlex.quote(target)
+                made = f"[ -d {quoted} ] || {{ {made} && chmod {bits:o} {quoted}; }}"
+            await sb.commands.run(made, user="root", timeout=60)
         elif member.issym():
             parent = posixpath.dirname(target)
             await sb.commands.run(
@@ -641,7 +673,7 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         timeout=60,
                     )
                 elif kind == InstructionType.WORKDIR:
-                    cwd = args[0]
+                    cwd = await _guest_path(sb, args[0], cwd, user)
                     await sb.commands.run(f"sudo mkdir -p {shlex.quote(cwd)}", timeout=60)
                 elif kind == InstructionType.USER:
                     user = args[0]
@@ -656,7 +688,7 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         on_stderr=lambda o: log("info", o),
                     )
                 elif kind == InstructionType.COPY:
-                    await _copy_step(sb, step, build.files, user, log)
+                    await _copy_step(sb, step, build.files, user, log, cwd)
             except _StepFailed:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -685,8 +717,13 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                 deadline = loop.time() + READY_TIMEOUT_S
                 while True:
                     try:
+                        # A check may itself wait (`wait_for_timeout`): it has all the time left.
                         await sb.commands.run(
-                            spec["readyCmd"], user=user, cwd=cwd, envs=envs, timeout=30
+                            spec["readyCmd"],
+                            user=user,
+                            cwd=cwd,
+                            envs=envs,
+                            timeout=max(1, deadline - loop.time()),
                         )
                         break
                     except Exception:  # noqa: BLE001 - not ready yet

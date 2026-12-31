@@ -194,23 +194,21 @@ class _UniffiRustBufferBuilder:
             rbuf = self.finalize()
             rbuf.free()
 
-    @contextlib.contextmanager
-    def _reserve(self, num_bytes):
-        if self.rbuf.len + num_bytes > self.rbuf.capacity:
-            self.rbuf = _UniffiRustBuffer.reserve(self.rbuf, num_bytes)
-        yield None
-        self.rbuf.len += num_bytes
-
     def _pack_into(self, size, format, value):
-        with self._reserve(size):
-            # XXX TODO: I feel like I should be able to use `struct.pack_into` here but can't figure it out.
-            for i, byte in enumerate(struct.pack(format, value)):
-                self.rbuf.data[self.rbuf.len + i] = byte
+        self.write(struct.pack(format, value))
 
     def write(self, value):
-        with self._reserve(len(value)):
-            for i, byte in enumerate(value):
-                self.rbuf.data[self.rbuf.len + i] = byte
+        size = len(value)
+        data = value if isinstance(value, bytes) else bytes(value)
+        if len(data) != size:
+            # A view with multi-byte items: callers prefix the item count, so write one byte per item.
+            data = bytes(iter(value))
+        rbuf = self.rbuf
+        if rbuf.len + size > rbuf.capacity:
+            rbuf = self.rbuf = _UniffiRustBuffer.reserve(rbuf, size)
+        # One bulk copy. Assigning through `rbuf.data[i]` runs the interpreter once per byte.
+        ctypes.memmove(ctypes.addressof(rbuf.data.contents) + rbuf.len, data, size)
+        rbuf.len += size
 
     def write_i8(self, v):
         self._pack_into(1, ">b", v)
@@ -1711,6 +1709,44 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
 
+class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u64"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**64
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u64()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u64(value)
+
+class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterUInt64.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterUInt64.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterUInt64.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 class _UniffiFfiConverterBoolean:
     @classmethod
     def check_lower(cls, value):
@@ -1731,6 +1767,110 @@ class _UniffiFfiConverterBoolean:
     @classmethod
     def write(cls, value, buf):
         buf.write_u8(value)
+
+@dataclass
+class ActiveContext:
+    def __init__(self, *, frontmost_pid:typing.Optional[int], frontmost_window_id:typing.Optional[int], app_name:typing.Optional[str], bundle_id:typing.Optional[str], window_title:typing.Optional[str], url_or_document:typing.Optional[str], display_id:typing.Optional[str], excluded:bool, screen_locked:bool):
+        self.frontmost_pid = frontmost_pid
+        self.frontmost_window_id = frontmost_window_id
+        self.app_name = app_name
+        self.bundle_id = bundle_id
+        self.window_title = window_title
+        self.url_or_document = url_or_document
+        self.display_id = display_id
+        self.excluded = excluded
+        self.screen_locked = screen_locked
+
+
+
+
+    def __str__(self):
+        return "ActiveContext(frontmost_pid={}, frontmost_window_id={}, app_name={}, bundle_id={}, window_title={}, url_or_document={}, display_id={}, excluded={}, screen_locked={})".format(self.frontmost_pid, self.frontmost_window_id, self.app_name, self.bundle_id, self.window_title, self.url_or_document, self.display_id, self.excluded, self.screen_locked)
+    def __eq__(self, other):
+        if self.frontmost_pid != other.frontmost_pid:
+            return False
+        if self.frontmost_window_id != other.frontmost_window_id:
+            return False
+        if self.app_name != other.app_name:
+            return False
+        if self.bundle_id != other.bundle_id:
+            return False
+        if self.window_title != other.window_title:
+            return False
+        if self.url_or_document != other.url_or_document:
+            return False
+        if self.display_id != other.display_id:
+            return False
+        if self.excluded != other.excluded:
+            return False
+        if self.screen_locked != other.screen_locked:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeActiveContext(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ActiveContext(
+            frontmost_pid=_UniffiFfiConverterOptionalUInt32.read(buf),
+            frontmost_window_id=_UniffiFfiConverterOptionalUInt64.read(buf),
+            app_name=_UniffiFfiConverterOptionalString.read(buf),
+            bundle_id=_UniffiFfiConverterOptionalString.read(buf),
+            window_title=_UniffiFfiConverterOptionalString.read(buf),
+            url_or_document=_UniffiFfiConverterOptionalString.read(buf),
+            display_id=_UniffiFfiConverterOptionalString.read(buf),
+            excluded=_UniffiFfiConverterBoolean.read(buf),
+            screen_locked=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.frontmost_pid)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.frontmost_window_id)
+        _UniffiFfiConverterOptionalString.check_lower(value.app_name)
+        _UniffiFfiConverterOptionalString.check_lower(value.bundle_id)
+        _UniffiFfiConverterOptionalString.check_lower(value.window_title)
+        _UniffiFfiConverterOptionalString.check_lower(value.url_or_document)
+        _UniffiFfiConverterOptionalString.check_lower(value.display_id)
+        _UniffiFfiConverterBoolean.check_lower(value.excluded)
+        _UniffiFfiConverterBoolean.check_lower(value.screen_locked)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalUInt32.write(value.frontmost_pid, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.frontmost_window_id, buf)
+        _UniffiFfiConverterOptionalString.write(value.app_name, buf)
+        _UniffiFfiConverterOptionalString.write(value.bundle_id, buf)
+        _UniffiFfiConverterOptionalString.write(value.window_title, buf)
+        _UniffiFfiConverterOptionalString.write(value.url_or_document, buf)
+        _UniffiFfiConverterOptionalString.write(value.display_id, buf)
+        _UniffiFfiConverterBoolean.write(value.excluded, buf)
+        _UniffiFfiConverterBoolean.write(value.screen_locked, buf)
+
+@dataclass
+class ActiveContextInput:
+
+
+
+
+
+    def __str__(self):
+        return "ActiveContextInput()".format()
+    def __eq__(self, other):
+        return True
+
+class _UniffiFfiConverterTypeActiveContextInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ActiveContextInput(
+        )
+
+    @staticmethod
+    def check_lower(value):
+        pass
+
+    @staticmethod
+    def write(value, buf):
+        pass
 
 @dataclass
 class AppInfo:
@@ -1804,18 +1944,442 @@ class _UniffiFfiConverterTypeAppInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.kind, buf)
         _UniffiFfiConverterOptionalString.write(value.last_used, buf)
 
-class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
-    CLASS_NAME = "u64"
-    VALUE_MIN = 0
-    VALUE_MAX = 2**64
+@dataclass
+class BrowserPage:
+    def __init__(self, *, title:typing.Optional[str], host:typing.Optional[str], url:typing.Optional[str]):
+        self.title = title
+        self.host = host
+        self.url = url
 
+
+
+
+    def __str__(self):
+        return "BrowserPage(title={}, host={}, url={})".format(self.title, self.host, self.url)
+    def __eq__(self, other):
+        if self.title != other.title:
+            return False
+        if self.host != other.host:
+            return False
+        if self.url != other.url:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeBrowserPage(_UniffiConverterRustBuffer):
     @staticmethod
     def read(buf):
-        return buf.read_u64()
+        return BrowserPage(
+            title=_UniffiFfiConverterOptionalString.read(buf),
+            host=_UniffiFfiConverterOptionalString.read(buf),
+            url=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalString.check_lower(value.title)
+        _UniffiFfiConverterOptionalString.check_lower(value.host)
+        _UniffiFfiConverterOptionalString.check_lower(value.url)
 
     @staticmethod
     def write(value, buf):
-        buf.write_u64(value)
+        _UniffiFfiConverterOptionalString.write(value.title, buf)
+        _UniffiFfiConverterOptionalString.write(value.host, buf)
+        _UniffiFfiConverterOptionalString.write(value.url, buf)
+
+class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterBoolean.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterBoolean.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterBoolean.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class BrowserTab:
+    def __init__(self, *, tab_ref:str, title:typing.Optional[str], active:typing.Optional[bool]):
+        self.tab_ref = tab_ref
+        self.title = title
+        self.active = active
+
+
+
+
+    def __str__(self):
+        return "BrowserTab(tab_ref={}, title={}, active={})".format(self.tab_ref, self.title, self.active)
+    def __eq__(self, other):
+        if self.tab_ref != other.tab_ref:
+            return False
+        if self.title != other.title:
+            return False
+        if self.active != other.active:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeBrowserTab(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return BrowserTab(
+            tab_ref=_UniffiFfiConverterString.read(buf),
+            title=_UniffiFfiConverterOptionalString.read(buf),
+            active=_UniffiFfiConverterOptionalBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.tab_ref)
+        _UniffiFfiConverterOptionalString.check_lower(value.title)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.active)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.tab_ref, buf)
+        _UniffiFfiConverterOptionalString.write(value.title, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.active, buf)
+
+@dataclass
+class BrowserTabSelection:
+    """
+    Returned only after native selection state confirms the requested tab.
+"""
+    def __init__(self, *, pid:int, window_id:int, tab_ref:str):
+        self.pid = pid
+        self.window_id = window_id
+        self.tab_ref = tab_ref
+
+
+
+
+    def __str__(self):
+        return "BrowserTabSelection(pid={}, window_id={}, tab_ref={})".format(self.pid, self.window_id, self.tab_ref)
+    def __eq__(self, other):
+        if self.pid != other.pid:
+            return False
+        if self.window_id != other.window_id:
+            return False
+        if self.tab_ref != other.tab_ref:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeBrowserTabSelection(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return BrowserTabSelection(
+            pid=_UniffiFfiConverterUInt32.read(buf),
+            window_id=_UniffiFfiConverterUInt64.read(buf),
+            tab_ref=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.pid)
+        _UniffiFfiConverterUInt64.check_lower(value.window_id)
+        _UniffiFfiConverterString.check_lower(value.tab_ref)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.pid, buf)
+        _UniffiFfiConverterUInt64.write(value.window_id, buf)
+        _UniffiFfiConverterString.write(value.tab_ref, buf)
+
+
+
+
+
+
+class BrowserEngineFamily(enum.Enum):
+
+    CHROMIUM = 0
+
+    GECKO = 1
+
+    WEBKIT = 2
+
+    UNKNOWN = 3
+
+
+
+class _UniffiFfiConverterTypeBrowserEngineFamily(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return BrowserEngineFamily.CHROMIUM
+        if variant == 2:
+            return BrowserEngineFamily.GECKO
+        if variant == 3:
+            return BrowserEngineFamily.WEBKIT
+        if variant == 4:
+            return BrowserEngineFamily.UNKNOWN
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == BrowserEngineFamily.CHROMIUM:
+            return
+        if value == BrowserEngineFamily.GECKO:
+            return
+        if value == BrowserEngineFamily.WEBKIT:
+            return
+        if value == BrowserEngineFamily.UNKNOWN:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == BrowserEngineFamily.CHROMIUM:
+            buf.write_i32(1)
+        if value == BrowserEngineFamily.GECKO:
+            buf.write_i32(2)
+        if value == BrowserEngineFamily.WEBKIT:
+            buf.write_i32(3)
+        if value == BrowserEngineFamily.UNKNOWN:
+            buf.write_i32(4)
+
+
+
+
+
+
+
+
+class BrowserTabsStatus(enum.Enum):
+
+    AVAILABLE = 0
+
+    NOT_BROWSER = 1
+
+    PRIVATE = 2
+
+    UNKNOWN = 3
+    """
+    Accessibility could not establish the tab strip and window privacy.
+"""
+
+
+
+class _UniffiFfiConverterTypeBrowserTabsStatus(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return BrowserTabsStatus.AVAILABLE
+        if variant == 2:
+            return BrowserTabsStatus.NOT_BROWSER
+        if variant == 3:
+            return BrowserTabsStatus.PRIVATE
+        if variant == 4:
+            return BrowserTabsStatus.UNKNOWN
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == BrowserTabsStatus.AVAILABLE:
+            return
+        if value == BrowserTabsStatus.NOT_BROWSER:
+            return
+        if value == BrowserTabsStatus.PRIVATE:
+            return
+        if value == BrowserTabsStatus.UNKNOWN:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == BrowserTabsStatus.AVAILABLE:
+            buf.write_i32(1)
+        if value == BrowserTabsStatus.NOT_BROWSER:
+            buf.write_i32(2)
+        if value == BrowserTabsStatus.PRIVATE:
+            buf.write_i32(3)
+        if value == BrowserTabsStatus.UNKNOWN:
+            buf.write_i32(4)
+
+
+
+class _UniffiFfiConverterSequenceTypeBrowserTab(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeBrowserTab.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeBrowserTab.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeBrowserTab.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterOptionalTypeBrowserPage(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeBrowserPage.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeBrowserPage.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeBrowserPage.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class BrowserWindowTabs:
+    def __init__(self, *, pid:int, window_id:int, is_browser:bool, product:typing.Optional[str], family:BrowserEngineFamily, status:BrowserTabsStatus, is_private:typing.Optional[bool], tabs:typing.List[BrowserTab], active_tab_ref:typing.Optional[str], page:typing.Optional[BrowserPage]):
+        self.pid = pid
+        self.window_id = window_id
+        self.is_browser = is_browser
+        self.product = product
+        self.family = family
+        self.status = status
+        self.is_private = is_private
+        self.tabs = tabs
+        self.active_tab_ref = active_tab_ref
+        self.page = page
+
+
+
+
+    def __str__(self):
+        return "BrowserWindowTabs(pid={}, window_id={}, is_browser={}, product={}, family={}, status={}, is_private={}, tabs={}, active_tab_ref={}, page={})".format(self.pid, self.window_id, self.is_browser, self.product, self.family, self.status, self.is_private, self.tabs, self.active_tab_ref, self.page)
+    def __eq__(self, other):
+        if self.pid != other.pid:
+            return False
+        if self.window_id != other.window_id:
+            return False
+        if self.is_browser != other.is_browser:
+            return False
+        if self.product != other.product:
+            return False
+        if self.family != other.family:
+            return False
+        if self.status != other.status:
+            return False
+        if self.is_private != other.is_private:
+            return False
+        if self.tabs != other.tabs:
+            return False
+        if self.active_tab_ref != other.active_tab_ref:
+            return False
+        if self.page != other.page:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeBrowserWindowTabs(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return BrowserWindowTabs(
+            pid=_UniffiFfiConverterUInt32.read(buf),
+            window_id=_UniffiFfiConverterUInt64.read(buf),
+            is_browser=_UniffiFfiConverterBoolean.read(buf),
+            product=_UniffiFfiConverterOptionalString.read(buf),
+            family=_UniffiFfiConverterTypeBrowserEngineFamily.read(buf),
+            status=_UniffiFfiConverterTypeBrowserTabsStatus.read(buf),
+            is_private=_UniffiFfiConverterOptionalBoolean.read(buf),
+            tabs=_UniffiFfiConverterSequenceTypeBrowserTab.read(buf),
+            active_tab_ref=_UniffiFfiConverterOptionalString.read(buf),
+            page=_UniffiFfiConverterOptionalTypeBrowserPage.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.pid)
+        _UniffiFfiConverterUInt64.check_lower(value.window_id)
+        _UniffiFfiConverterBoolean.check_lower(value.is_browser)
+        _UniffiFfiConverterOptionalString.check_lower(value.product)
+        _UniffiFfiConverterTypeBrowserEngineFamily.check_lower(value.family)
+        _UniffiFfiConverterTypeBrowserTabsStatus.check_lower(value.status)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.is_private)
+        _UniffiFfiConverterSequenceTypeBrowserTab.check_lower(value.tabs)
+        _UniffiFfiConverterOptionalString.check_lower(value.active_tab_ref)
+        _UniffiFfiConverterOptionalTypeBrowserPage.check_lower(value.page)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.pid, buf)
+        _UniffiFfiConverterUInt64.write(value.window_id, buf)
+        _UniffiFfiConverterBoolean.write(value.is_browser, buf)
+        _UniffiFfiConverterOptionalString.write(value.product, buf)
+        _UniffiFfiConverterTypeBrowserEngineFamily.write(value.family, buf)
+        _UniffiFfiConverterTypeBrowserTabsStatus.write(value.status, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.is_private, buf)
+        _UniffiFfiConverterSequenceTypeBrowserTab.write(value.tabs, buf)
+        _UniffiFfiConverterOptionalString.write(value.active_tab_ref, buf)
+        _UniffiFfiConverterOptionalTypeBrowserPage.write(value.page, buf)
+
+@dataclass
+class BrowserWindowTabsInput:
+    def __init__(self, *, pid:int, window_id:int):
+        self.pid = pid
+        self.window_id = window_id
+
+
+
+
+    def __str__(self):
+        return "BrowserWindowTabsInput(pid={}, window_id={})".format(self.pid, self.window_id)
+    def __eq__(self, other):
+        if self.pid != other.pid:
+            return False
+        if self.window_id != other.window_id:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeBrowserWindowTabsInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return BrowserWindowTabsInput(
+            pid=_UniffiFfiConverterUInt32.read(buf),
+            window_id=_UniffiFfiConverterUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.pid)
+        _UniffiFfiConverterUInt64.check_lower(value.window_id)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.pid, buf)
+        _UniffiFfiConverterUInt64.write(value.window_id, buf)
 
 
 
@@ -1826,9 +2390,8 @@ class ActionTarget:
     """
     Exact capture/input target selected independently for each action.
 
-    `display_id="primary"` is the portable desktop target in this release.
-    Platforms that cannot address another display reject it explicitly rather
-    than silently changing coordinate spaces.
+    Use `primary` for the default desktop or a monitor name returned by
+    `get_desktop_state(metadata_only="display")`.
 """
     def __init__(self):
         raise RuntimeError("ActionTarget cannot be instantiated directly")
@@ -2631,31 +3194,6 @@ class _UniffiFfiConverterTypeCursorBadgeOutput(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterBoolean.write(value.show_session_label, buf)
 
-class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterBoolean.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterBoolean.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterBoolean.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
 @dataclass
 class CursorBadgeSelection:
     """
@@ -2725,6 +3263,199 @@ class _UniffiFfiConverterTypeCursorPointOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterFloat64.write(value.x, buf)
         _UniffiFfiConverterFloat64.write(value.y, buf)
 
+
+
+
+
+
+class PreferredAppSource(enum.Enum):
+
+    OS_DEFAULT = 0
+
+    RUNNING = 1
+
+    INSTALLED = 2
+
+
+
+class _UniffiFfiConverterTypePreferredAppSource(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return PreferredAppSource.OS_DEFAULT
+        if variant == 2:
+            return PreferredAppSource.RUNNING
+        if variant == 3:
+            return PreferredAppSource.INSTALLED
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == PreferredAppSource.OS_DEFAULT:
+            return
+        if value == PreferredAppSource.RUNNING:
+            return
+        if value == PreferredAppSource.INSTALLED:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == PreferredAppSource.OS_DEFAULT:
+            buf.write_i32(1)
+        if value == PreferredAppSource.RUNNING:
+            buf.write_i32(2)
+        if value == PreferredAppSource.INSTALLED:
+            buf.write_i32(3)
+
+
+
+@dataclass
+class PreferredApp:
+    """
+    An application identity, without command lines, file paths or window titles.
+"""
+    def __init__(self, *, name:str, identifier:str, source:PreferredAppSource):
+        self.name = name
+        self.identifier = identifier
+        self.source = source
+
+
+
+
+    def __str__(self):
+        return "PreferredApp(name={}, identifier={}, source={})".format(self.name, self.identifier, self.source)
+    def __eq__(self, other):
+        if self.name != other.name:
+            return False
+        if self.identifier != other.identifier:
+            return False
+        if self.source != other.source:
+            return False
+        return True
+
+class _UniffiFfiConverterTypePreferredApp(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return PreferredApp(
+            name=_UniffiFfiConverterString.read(buf),
+            identifier=_UniffiFfiConverterString.read(buf),
+            source=_UniffiFfiConverterTypePreferredAppSource.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.name)
+        _UniffiFfiConverterString.check_lower(value.identifier)
+        _UniffiFfiConverterTypePreferredAppSource.check_lower(value.source)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.name, buf)
+        _UniffiFfiConverterString.write(value.identifier, buf)
+        _UniffiFfiConverterTypePreferredAppSource.write(value.source, buf)
+
+class _UniffiFfiConverterOptionalTypePreferredApp(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypePreferredApp.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypePreferredApp.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypePreferredApp.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class DefaultApps:
+    """
+    Each category is omitted when no permitted candidate is known.
+"""
+    def __init__(self, *, browser:typing.Optional[PreferredApp], mail:typing.Optional[PreferredApp], editor:typing.Optional[PreferredApp], pdf:typing.Optional[PreferredApp], terminal:typing.Optional[PreferredApp], music:typing.Optional[PreferredApp], chat:typing.Optional[PreferredApp], notes:typing.Optional[PreferredApp]):
+        self.browser = browser
+        self.mail = mail
+        self.editor = editor
+        self.pdf = pdf
+        self.terminal = terminal
+        self.music = music
+        self.chat = chat
+        self.notes = notes
+
+
+
+
+    def __str__(self):
+        return "DefaultApps(browser={}, mail={}, editor={}, pdf={}, terminal={}, music={}, chat={}, notes={})".format(self.browser, self.mail, self.editor, self.pdf, self.terminal, self.music, self.chat, self.notes)
+    def __eq__(self, other):
+        if self.browser != other.browser:
+            return False
+        if self.mail != other.mail:
+            return False
+        if self.editor != other.editor:
+            return False
+        if self.pdf != other.pdf:
+            return False
+        if self.terminal != other.terminal:
+            return False
+        if self.music != other.music:
+            return False
+        if self.chat != other.chat:
+            return False
+        if self.notes != other.notes:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDefaultApps(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DefaultApps(
+            browser=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            mail=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            editor=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            pdf=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            terminal=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            music=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            chat=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            notes=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.browser)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.mail)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.editor)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.pdf)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.terminal)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.music)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.chat)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.notes)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.browser, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.mail, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.editor, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.pdf, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.terminal, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.music, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.chat, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.notes, buf)
+
 class _UniffiFfiConverterOptionalTypeActionTarget(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -2747,31 +3478,6 @@ class _UniffiFfiConverterOptionalTypeActionTarget(_UniffiConverterRustBuffer):
             return None
         elif flag == 1:
             return _UniffiFfiConverterTypeActionTarget.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterUInt64.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterUInt64.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterUInt64.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
@@ -3232,7 +3938,7 @@ class _UniffiFfiConverterOptionalTypeDesktopMetadata(_UniffiConverterRustBuffer)
 
 @dataclass
 class GetDesktopStateInput:
-    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT, screenshot_format:typing.Optional[str] = _DEFAULT, screenshot_quality:typing.Optional[int] = _DEFAULT, display_only:typing.Optional[bool] = _DEFAULT):
+    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT, screenshot_format:typing.Optional[str] = _DEFAULT, screenshot_quality:typing.Optional[int] = _DEFAULT, display_only:typing.Optional[bool] = _DEFAULT, display_id:typing.Optional[str] = _DEFAULT):
         self.session = session
         self.screenshot_out_file = screenshot_out_file
         if max_image_dimension is _DEFAULT:
@@ -3255,12 +3961,16 @@ class GetDesktopStateInput:
             self.display_only = None
         else:
             self.display_only = display_only
+        if display_id is _DEFAULT:
+            self.display_id = None
+        else:
+            self.display_id = display_id
 
 
 
 
     def __str__(self):
-        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={}, screenshot_format={}, screenshot_quality={}, display_only={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only, self.screenshot_format, self.screenshot_quality, self.display_only)
+        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={}, screenshot_format={}, screenshot_quality={}, display_only={}, display_id={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only, self.screenshot_format, self.screenshot_quality, self.display_only, self.display_id)
     def __eq__(self, other):
         if self.session != other.session:
             return False
@@ -3276,6 +3986,8 @@ class GetDesktopStateInput:
             return False
         if self.display_only != other.display_only:
             return False
+        if self.display_id != other.display_id:
+            return False
         return True
 
 class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
@@ -3289,6 +4001,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
             screenshot_format=_UniffiFfiConverterOptionalString.read(buf),
             screenshot_quality=_UniffiFfiConverterOptionalUInt32.read(buf),
             display_only=_UniffiFfiConverterOptionalBoolean.read(buf),
+            display_id=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -3300,6 +4013,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.screenshot_format)
         _UniffiFfiConverterOptionalUInt32.check_lower(value.screenshot_quality)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.display_only)
+        _UniffiFfiConverterOptionalString.check_lower(value.display_id)
 
     @staticmethod
     def write(value, buf):
@@ -3310,6 +4024,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.screenshot_format, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.screenshot_quality, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.display_only, buf)
+        _UniffiFfiConverterOptionalString.write(value.display_id, buf)
 
 @dataclass
 class GetSessionInput:
@@ -5539,6 +6254,165 @@ class _UniffiFfiConverterTypePressKeyInput(_UniffiConverterRustBuffer):
 
 
 
+class ScreenLockState(enum.Enum):
+
+    LOCKED = 0
+
+    UNLOCKED = 1
+
+    UNAVAILABLE = 2
+
+    UNKNOWN = 3
+
+
+
+class _UniffiFfiConverterTypeScreenLockState(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return ScreenLockState.LOCKED
+        if variant == 2:
+            return ScreenLockState.UNLOCKED
+        if variant == 3:
+            return ScreenLockState.UNAVAILABLE
+        if variant == 4:
+            return ScreenLockState.UNKNOWN
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == ScreenLockState.LOCKED:
+            return
+        if value == ScreenLockState.UNLOCKED:
+            return
+        if value == ScreenLockState.UNAVAILABLE:
+            return
+        if value == ScreenLockState.UNKNOWN:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == ScreenLockState.LOCKED:
+            buf.write_i32(1)
+        if value == ScreenLockState.UNLOCKED:
+            buf.write_i32(2)
+        if value == ScreenLockState.UNAVAILABLE:
+            buf.write_i32(3)
+        if value == ScreenLockState.UNKNOWN:
+            buf.write_i32(4)
+
+
+
+class _UniffiFfiConverterOptionalTypeScreenLockState(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeScreenLockState.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeScreenLockState.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeScreenLockState.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class ScreenLockInput:
+    def __init__(self, *, after:typing.Optional[ScreenLockState] = _DEFAULT, timeout_ms:typing.Optional[int] = _DEFAULT):
+        if after is _DEFAULT:
+            self.after = None
+        else:
+            self.after = after
+        if timeout_ms is _DEFAULT:
+            self.timeout_ms = None
+        else:
+            self.timeout_ms = timeout_ms
+
+
+
+
+    def __str__(self):
+        return "ScreenLockInput(after={}, timeout_ms={})".format(self.after, self.timeout_ms)
+    def __eq__(self, other):
+        if self.after != other.after:
+            return False
+        if self.timeout_ms != other.timeout_ms:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeScreenLockInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ScreenLockInput(
+            after=_UniffiFfiConverterOptionalTypeScreenLockState.read(buf),
+            timeout_ms=_UniffiFfiConverterOptionalUInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalTypeScreenLockState.check_lower(value.after)
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.timeout_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalTypeScreenLockState.write(value.after, buf)
+        _UniffiFfiConverterOptionalUInt32.write(value.timeout_ms, buf)
+
+@dataclass
+class ScreenLockStatus:
+    def __init__(self, *, state:ScreenLockState, screen_locked:bool):
+        self.state = state
+        self.screen_locked = screen_locked
+
+
+
+
+    def __str__(self):
+        return "ScreenLockStatus(state={}, screen_locked={})".format(self.state, self.screen_locked)
+    def __eq__(self, other):
+        if self.state != other.state:
+            return False
+        if self.screen_locked != other.screen_locked:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeScreenLockStatus(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ScreenLockStatus(
+            state=_UniffiFfiConverterTypeScreenLockState.read(buf),
+            screen_locked=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeScreenLockState.check_lower(value.state)
+        _UniffiFfiConverterBoolean.check_lower(value.screen_locked)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeScreenLockState.write(value.state, buf)
+        _UniffiFfiConverterBoolean.write(value.screen_locked, buf)
+
+
+
+
+
+
 class ScrollDirection(enum.Enum):
 
     UP = 0
@@ -5729,6 +6603,48 @@ class _UniffiFfiConverterTypeScrollInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeScrollBy.write(value.by, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.amount, buf)
         _UniffiFfiConverterOptionalTypeInputDeliveryMode.write(value.delivery_mode, buf)
+
+@dataclass
+class SelectBrowserTabInput:
+    def __init__(self, *, pid:int, window_id:int, tab_ref:str):
+        self.pid = pid
+        self.window_id = window_id
+        self.tab_ref = tab_ref
+
+
+
+
+    def __str__(self):
+        return "SelectBrowserTabInput(pid={}, window_id={}, tab_ref={})".format(self.pid, self.window_id, self.tab_ref)
+    def __eq__(self, other):
+        if self.pid != other.pid:
+            return False
+        if self.window_id != other.window_id:
+            return False
+        if self.tab_ref != other.tab_ref:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeSelectBrowserTabInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return SelectBrowserTabInput(
+            pid=_UniffiFfiConverterUInt32.read(buf),
+            window_id=_UniffiFfiConverterUInt64.read(buf),
+            tab_ref=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.pid)
+        _UniffiFfiConverterUInt64.check_lower(value.window_id)
+        _UniffiFfiConverterString.check_lower(value.tab_ref)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.pid, buf)
+        _UniffiFfiConverterUInt64.write(value.window_id, buf)
+        _UniffiFfiConverterString.write(value.tab_ref, buf)
 
 @dataclass
 class SessionStateOutput:
@@ -7240,11 +8156,14 @@ __all__ = [
     "ActionEffect",
     "ActionRoute",
     "ActionCommit",
+    "BrowserEngineFamily",
+    "BrowserTabsStatus",
     "ActionTarget",
     "ClickPosition",
     "InputDeliveryMode",
     "ClickButton",
     "ClipboardScope",
+    "PreferredAppSource",
     "DesktopMetadata",
     "SessionLifecycleState",
     "SessionClientKindOutput",
@@ -7252,6 +8171,7 @@ __all__ = [
     "VisualRegionKind",
     "VisualCaptureSource",
     "VisualActionCoordinateSpace",
+    "ScreenLockState",
     "ScrollDirection",
     "ScrollBy",
     "VisualParseErrorCode",
@@ -7264,7 +8184,14 @@ __all__ = [
     "ActionEvidence",
     "ActionNextCall",
     "ActionResult",
+    "ActiveContext",
+    "ActiveContextInput",
     "AppInfo",
+    "BrowserPage",
+    "BrowserTab",
+    "BrowserTabSelection",
+    "BrowserWindowTabs",
+    "BrowserWindowTabsInput",
     "ClickInput",
     "ClipboardReadInput",
     "ClipboardReadOutput",
@@ -7273,6 +8200,8 @@ __all__ = [
     "CursorBadgeOutput",
     "CursorBadgeSelection",
     "CursorPointOutput",
+    "PreferredApp",
+    "DefaultApps",
     "DragInput",
     "ElementCustomAction",
     "ElementFrame",
@@ -7305,7 +8234,10 @@ __all__ = [
     "VisualParseTiming",
     "ParseVisualRegionsOutput",
     "PressKeyInput",
+    "ScreenLockInput",
+    "ScreenLockStatus",
     "ScrollInput",
+    "SelectBrowserTabInput",
     "SessionStateOutput",
     "SetAgentCursorInput",
     "SetAgentCursorOutput",

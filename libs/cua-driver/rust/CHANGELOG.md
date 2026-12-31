@@ -1,5 +1,75 @@
 # Changelog
 
+## [0.91.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.90.0...cua-driver-rs-v0.91.0) (2026-12-31)
+
+
+### Features
+
+* **cua-driver:** add native browser-tab inspection and default-browser URL launch ([#11548](https://github.com/trycua/cua/issues/11548)) ([978e279](https://github.com/trycua/cua/commit/978e2796f1806b90da69cd8817d508a1603c153f))
+* **cua-driver:** let agents dismiss system security prompts (CUA-5451) ([#11517](https://github.com/trycua/cua/issues/11517)) ([4c22919](https://github.com/trycua/cua/commit/4c22919e0ee64048cfc9e3e7a4a03cc77024c7b2))
+
+
+### Bug Fixes
+
+* **cua-driver:** confirm macOS AX click on clicked-element label or state flip ([#11563](https://github.com/trycua/cua/issues/11563)) ([7ebc7e1](https://github.com/trycua/cua/commit/7ebc7e1f1f13e761700705572f65ea6b00014d76))
+* **cua-driver:** honor locked_input in screen-lock admission ([#11522](https://github.com/trycua/cua/issues/11522)) ([2eb880c](https://github.com/trycua/cua/commit/2eb880c1aa446ec22731b1a9c5ca1a146d0d8bd1))
+* **cua-driver:** include AX descriptions and HTML tooltips in browser snapshots ([#11521](https://github.com/trycua/cua/issues/11521)) ([c528204](https://github.com/trycua/cua/commit/c528204dd5e9eca2dfb6e611f378d0af408b9edb))
+* **cua-driver:** keep agent skill packs current and report stale copies ([#11483](https://github.com/trycua/cua/issues/11483)) ([6629c82](https://github.com/trycua/cua/commit/6629c82b9146cbc6c58a43a5a728b1b1401d3388)), closes [#11478](https://github.com/trycua/cua/issues/11478) [#11479](https://github.com/trycua/cua/issues/11479)
+* **cua-driver:** keep saved settings intact and enforce manifest file rules ([#11529](https://github.com/trycua/cua/issues/11529)) ([8961668](https://github.com/trycua/cua/commit/8961668236895c8f06515b6004b3a91c3eda15f5))
+* **cua-driver:** keep typed text, agent configs and the reply channel safe ([#11541](https://github.com/trycua/cua/issues/11541)) ([b4accc3](https://github.com/trycua/cua/commit/b4accc35234f86f993a51ef20e02f97869964be2))
+* **cua-driver:** keep Windows elements alive and app windows enabled ([#11535](https://github.com/trycua/cua/issues/11535)) ([c2671b9](https://github.com/trycua/cua/commit/c2671b9d841dac66051ca84d5fa7b0be144500c0))
+* **cua-driver:** list and resolve untitled Windows top-level windows ([#9855](https://github.com/trycua/cua/issues/9855)) ([8959428](https://github.com/trycua/cua/commit/8959428461b714de14c2495f9a4fdd8acaefe440))
+* **cua-driver:** reuse armed input gate in click_focused ([#11477](https://github.com/trycua/cua/issues/11477)) ([1711126](https://github.com/trycua/cua/commit/171112654948c94400afb3f439109e29bebc2b43))
+* **cua-driver:** scope macOS Open/Save panel checks and cache connections ([#11488](https://github.com/trycua/cua/issues/11488)) ([9ac97e9](https://github.com/trycua/cua/commit/9ac97e9419f1aa5fea5d78caf61d0fca6365a495))
+
+## [0.90.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.89.0...cua-driver-rs-v0.90.0) (2026-12-30)
+
+
+### Features
+
+* **cua-driver:** discover native OS default and preferred apps across macOS, Linux, and Windows ([#11439](https://github.com/trycua/cua/issues/11439)) ([32cdc78](https://github.com/trycua/cua/commit/32cdc78caab5ed88235f542ae0ca5d62f1aa7bc0))
+
+
+### Bug Fixes
+
+* **cua-driver:** cache macOS screen-lock checks and panel-service lookups ([#11468](https://github.com/trycua/cua/issues/11468)) ([8fbb395](https://github.com/trycua/cua/commit/8fbb395b6f79558b0be9a5b131158d6cff31edb2))
+* **cua-driver:** check macOS Open/Save panels without reading every window ([#11411](https://github.com/trycua/cua/issues/11411)) ([258103d](https://github.com/trycua/cua/commit/258103dcbc221e487eccc77231b6dc0123449fdd))
+* **cua-driver:** deliver the first Windows click in a reopened WinUI menu ([#11432](https://github.com/trycua/cua/issues/11432)) ([e9af099](https://github.com/trycua/cua/commit/e9af099f1464dc72a8fdc2611243c156f56ebf80))
+* **cua-driver:** keep macOS input admission fast when the screen is unlocked ([#11446](https://github.com/trycua/cua/issues/11446)) ([1838873](https://github.com/trycua/cua/commit/1838873dd5f64e4a5085efb7cd026106e42858f0))
+
+
+### Performance Improvements
+
+* **cua-driver:** wake live checks on paints and verify native presses ([#11448](https://github.com/trycua/cua/issues/11448)) ([422ec01](https://github.com/trycua/cua/commit/422ec01b210a10c69ddd57843335c68b12af6abb))
+
+## [0.89.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.2...cua-driver-rs-v0.89.0) (2026-12-30)
+
+
+### Features
+
+* **cua-driver:** add CaptureFilter, fail-closed ExcludedAppsPolicy, active_context, and screen_lock ([#11346](https://github.com/trycua/cua/issues/11346)) ([20f6a9c](https://github.com/trycua/cua/commit/20f6a9c3a8f2946dc565701a48fee274e8375a17))
+* **cua-driver:** unify display primitives and add full multi-monitor support ([#11314](https://github.com/trycua/cua/issues/11314)) ([06c2c4d](https://github.com/trycua/cua/commit/06c2c4d5bec41588b6ba8b40fde9549200150813))
+
+
+### Bug Fixes
+
+* **cua-driver,ci:** eliminate flaky unit/E2E tests and fix CI cache, prelink, and timeout bottlenecks ([#11227](https://github.com/trycua/cua/issues/11227)) ([b5cc29a](https://github.com/trycua/cua/commit/b5cc29ac652e4649a266e17cd418462e33744c8f))
+* **cua-driver:** avoid false screen_locked refusals when macOS lock probe is indeterminate ([#11261](https://github.com/trycua/cua/issues/11261)) ([64fc278](https://github.com/trycua/cua/commit/64fc27876d6bd052d9401f1cfba14e085ce05ee8)), closes [#10836](https://github.com/trycua/cua/issues/10836)
+* **cua-driver:** bound shared_display budget, preserve SCK SkyLight reserve, and record step timings ([#11245](https://github.com/trycua/cua/issues/11245)) ([bab80b1](https://github.com/trycua/cua/commit/bab80b1d7cf43e7d322f34ad83db474de957d53b))
+* **cua-driver:** check only the named points before a mixed live plan ([#11395](https://github.com/trycua/cua/issues/11395)) ([c429a38](https://github.com/trycua/cua/commit/c429a389b9e98bd28cc6f3ee2399c4eaf64a78dd))
+* **cua-driver:** cut shared_display WindowServer round trips and stop native fallback storms on timeout ([#11277](https://github.com/trycua/cua/issues/11277)) ([7c31270](https://github.com/trycua/cua/commit/7c312709ea5d2473a71fc845a69976a1cc54ee14))
+* **cua-driver:** populate macOS Display.monitors and fix multi-monitor frame wording ([#11229](https://github.com/trycua/cua/issues/11229)) ([485da7a](https://github.com/trycua/cua/commit/485da7a6d0ccfce0c9d4aec6b407df5b684e651f))
+* **cua-driver:** respect Z-order in CaptureFilter include_window_ids fallback masking ([#11376](https://github.com/trycua/cua/issues/11376)) ([e50092d](https://github.com/trycua/cua/commit/e50092d15184951ca08e2a473dabc1d520c57fb5))
+* **cua-driver:** rewrite a foreground set_value that File Explorer replaces on focus ([#11283](https://github.com/trycua/cua/issues/11283)) ([4bede37](https://github.com/trycua/cua/commit/4bede37fc687d05ccd2980f049369707c621d064))
+* **cua-driver:** unify Layer 1 capture on native RawFrame and drop subprocess hot paths ([#11236](https://github.com/trycua/cua/issues/11236)) ([5fe1d31](https://github.com/trycua/cua/commit/5fe1d3172c22f13dd5b2278ebe4f2d0052a9806f))
+
+
+### Performance Improvements
+
+* **cua-driver:** reuse caller display_frame_info in staged-frame crops ([#11342](https://github.com/trycua/cua/issues/11342)) ([10c9529](https://github.com/trycua/cua/commit/10c9529cb4f69e5b9b00605078e0bf55277fa364))
+* **cua-driver:** share native window frames with live views ([#11266](https://github.com/trycua/cua/issues/11266)) ([13bd121](https://github.com/trycua/cua/commit/13bd121a9379515bb2ca2e008b790fd4de179988))
+* **cua-driver:** trim redundant macOS accessibility reads ([#11300](https://github.com/trycua/cua/issues/11300)) ([f2503af](https://github.com/trycua/cua/commit/f2503afe5fca396e48788052b2125e1ea56fa670))
+
 ## [0.88.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.1...cua-driver-rs-v0.88.2) (2026-12-29)
 
 

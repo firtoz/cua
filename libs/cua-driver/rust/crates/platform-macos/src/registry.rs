@@ -11,6 +11,14 @@ use crate::{
 use cua_driver_core::{agent_cursor::OverlayUnavailableReason, wire::Wire};
 use std::sync::Arc;
 
+fn admit_lock_state(
+    scope: cua_driver_core::screen_lock::LockScope,
+    state: &cua_driver_core::screen_lock::LockState,
+) -> Result<(), cua_driver_core::os::Refusal> {
+    cua_driver_core::screen_lock::admit(scope, state, None)
+        .map_err(cua_driver_core::os::Refusal::from)
+}
+
 /// Register all macOS tools into the registry.
 pub(crate) fn register_all(
     registry: &mut Wire,
@@ -41,6 +49,7 @@ pub(crate) fn register_all_with_overlay_reason(
     if crate::session::install_screen_lock_observer() {
         crate::session::prewarm_screen_lock_cache();
     }
+    crate::windows::prewarm_panel_service_cache();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(State::new_with_runtime_services(
         Arc::default(),
@@ -56,20 +65,17 @@ pub(crate) fn register_all_with_overlay_reason(
         },
         Arc::new(MacosClipboard::new()),
     );
-    registry.lock_probe = Some(Arc::new(|scope| {
-        use cua_driver_core::screen_lock::{admit, LockState};
-        if crate::session::screen_locked() {
-            admit(*scope, &LockState::Locked("screen locked".into()), None)
-                .map_err(cua_driver_core::os::Refusal::from)?;
-        }
-        Ok(())
+    // Snapshot running PIDs directly from `proc_listallpids` so `launch_app`
+    // ownership tracking skips the full application inventory (and its
+    // `CGWindowListCopyWindowInfo` and installed-bundle scans). Fails closed
+    // (`None`) when empty. Set after `install_desktop`, which replaces the services.
+    registry.set_running_pids_resolver(Arc::new(crate::apps::running_pids_snapshot));
+    registry.lock_probe = Some(Arc::new(|&scope| {
+        admit_lock_state(scope, &crate::session::current_lock_state())
     }));
     registry.prompt_probe = Some(Arc::new(|target| {
         if let Some(pid) = target.pid.and_then(|n| i32::try_from(n).ok()) {
-            crate::security_prompt::refuse_pid(
-                cua_driver_core::security_prompt::PromptInput::Refuse,
-                pid,
-            )?;
+            crate::security_prompt::refuse_pid(target.prompt, pid)?;
         }
         Ok(())
     }));
@@ -119,7 +125,7 @@ mod security_prompt_target_tests {
             (
                 "click",
                 Box::new(state.tool(Operation::Click)),
-                serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
+                serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5, "button": "right"}),
             ),
             (
                 "hover",
@@ -187,6 +193,20 @@ mod security_prompt_target_tests {
                 "{name}: {result:?}"
             );
         }
+    }
+
+    /// Escape can only dismiss, so it passes the guard and fails later: the
+    /// fixture pid is not a real process.
+    #[tokio::test]
+    async fn escape_passes_the_prompt_guard() {
+        let _prompt = PromptShown::start();
+        let tool = State::new(false, false, None);
+        let tool = Arc::new(tool).tool(Operation::PressKey);
+        let key = |key: &str| serde_json::json!({"pid": PROMPT_PID, "window_id": 1, "key": key});
+        let escape = tool.invoke(key("escape")).await;
+        assert_ne!(code(&escape).as_deref(), Some(SECURITY_PROMPT_PROTECTED));
+        let enter = tool.invoke(key("return")).await;
+        assert_eq!(code(&enter).as_deref(), Some(SECURITY_PROMPT_PROTECTED));
     }
 
     #[tokio::test]
@@ -299,5 +319,54 @@ mod recording_start_guard_tests {
         assert!(ok.is_ok(), "anonymous start must never be gated");
         assert!(rec.current_state().enabled);
         let _ = rec.stop(StopBy::Anyone);
+    }
+}
+
+#[cfg(test)]
+mod lock_probe_tests {
+    use super::admit_lock_state;
+    use cua_driver_core::screen_lock::{LockScope, LockState};
+
+    #[test]
+    fn unknown_lock_state_admits_capture_and_never_emits_screen_locked() {
+        let scopes = [
+            LockScope::Capture,
+            LockScope::TargetBoundInput,
+            LockScope::DesktopInput,
+            LockScope::WindowInput,
+        ];
+        for scope in scopes {
+            assert!(admit_lock_state(scope, &LockState::Unlocked).is_ok());
+            let locked =
+                admit_lock_state(scope, &LockState::Locked("screen locked".into())).unwrap_err();
+            assert_eq!(locked.code(), "screen_locked", "{scope:?}");
+        }
+
+        let unknown = LockState::Unknown("an earlier screen-lock probe is still stalled".into());
+        assert!(admit_lock_state(LockScope::Capture, &unknown).is_ok());
+        for scope in [
+            LockScope::TargetBoundInput,
+            LockScope::DesktopInput,
+            LockScope::WindowInput,
+        ] {
+            let refused = admit_lock_state(scope, &unknown).unwrap_err();
+            assert_eq!(refused.code(), "foreground_unavailable", "{scope:?}");
+            assert_ne!(refused.code(), "screen_locked", "{scope:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod running_pids_resolver_tests {
+    #[test]
+    fn macos_registry_resolves_running_pids_without_the_window_list() {
+        let registry = crate::register_tools();
+        let resolver = registry
+            .running_pids_resolver()
+            .expect("macOS installs a running-pids resolver");
+        crate::windows::reset_thread_ipc_counters_for_test();
+        let pids = resolver().expect("the kernel process table is non-empty");
+        assert!(pids.contains(&i64::from(std::process::id())));
+        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
     }
 }

@@ -83,7 +83,15 @@ impl Operation {
         }
         ToolDef {
             name: name.into(),
-            description: self.description(platform).into(),
+            description: if self == ListApps {
+                format!(
+                    "{}\n\nThe default_apps summary lists permitted OS handlers and preferred apps by category. \
+                     Each entry includes name, identifier and source (os_default, running or installed).",
+                    self.description(platform)
+                )
+            } else {
+                self.description(platform).into()
+            },
             input_schema: self.input_schema(platform),
             read_only: matches!(self, ListApps | ListWindows | Desktop | Window)
                 || (self == Permissions && platform != Macos),
@@ -282,19 +290,19 @@ impl Operation {
             },
             Desktop => match platform {
                 Linux => "Capture the full display in the desktop action coordinate frame. Use the returned PNG directly \
-                    as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. \
+                    for desktop actions with the same display_id. Omit it for the default desktop. \
                     No AT-SPI walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
                     metadata_only \"display\" or \"pointer\".",
                 Windows => "Capture the full display in true screen pixels, full size unless `max_image_dimension` caps it. \
-                    Use its PNG as the coordinate source for actions whose target is \
-                    {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size. Vision-only: no UIA \
+                    Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. \
+                    Returns the true screen size. Vision-only: no UIA \
                     tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
                     metadata_only \"display\" or \"pointer\".",
                 Macos => "Capture the full display. The long edge is capped at `max_image_dimension` (the configured \
                     default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned \
                     image map back to the screen through the session's desktop capture scale or its `capture_id`. \
-                    Use its PNG as the coordinate source for actions whose target is \
-                    {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale \
+                    Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. \
+                    Returns the true screen size and backing scale \
                     factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
                     metadata_only \"display\" or \"pointer\".",
             },
@@ -414,14 +422,17 @@ impl Operation {
                 Linux => "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value \
                     from list_apps), name (tried as a direct command, then matched against installed .desktop \
                     applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of \
-                    URLs to open). Resolution precedence: urls > launch_path > name. bundle_id is accepted but \
+                    URLs to open). For HTTP(S) URLs alone the driver resolves the OS default browser, checks \
+                    exclusions, and opens its desktop entry. Resolution precedence: urls > launch_path > name. \
+                    bundle_id is accepted but \
                     ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to \
                     nothing launchable.",
                 Windows => "Launch a Windows app hidden — the driver never brings the target to the foreground, the \
                     target's window is launched with SW_SHOWNOACTIVATE so it does not steal focus from whatever is \
                     currently frontmost.\n\nProvide either `bundle_id` / `name` / `aumid` (resolved as below) or \
                     `path` (full path to an executable). If both `name` and `path` are given, `path` wins. `urls` \
-                    opens each URL in the default browser without activating it.\n\nRouting order: explicit `aumid` \
+                    opens each URL in the default browser without activating it. For HTTP(S) URLs alone the driver \
+                    checks the OS association against exclusions before dispatch.\n\nRouting order: explicit `aumid` \
                     (or a `bundle_id` containing `!`) activates the packaged app via \
                     `IApplicationActivationManager::ActivateApplication`, which captures the real packaged-process \
                     pid — required on Win11 for built-in apps like Notepad, Calculator, and Paint, which now ship as \
@@ -446,7 +457,8 @@ impl Operation {
                 Macos => "Launch a macOS app in the background — the target does NOT come to the foreground.\n\nProvide \
                     either `bundle_id` (preferred — unambiguous, e.g. `com.apple.calculator`) or `name` (e.g. \
                     \"Calculator\", or the absolute `.app` path from `list_apps` `launch_path`). If both are given, \
-                    bundle_id wins.\n\nOptional `urls` are handed to the app as open targets — for Finder, pass a \
+                    bundle_id wins. Omit both for HTTP(S) `urls` alone to use the OS default browser. An excluded \
+                    default is refused.\n\nOptional `urls` are handed to the app as open targets — for Finder, pass a \
                     folder path to open a backgrounded Finder window there.\n\nBrowser DevTools setup belongs to \
                     `browser_prepare`, which can prove that a separate isolated profile is driver-owned before \
                     enabling CDP.\n\nOptional `webkit_inspector_port`: opens a WebKit inspector server on the \
@@ -976,6 +988,7 @@ impl Operation {
                 "screenshot_quality": screenshot_quality_schema(),
             }),
             Desktop => json!({
+                "display_id": super::selector_schema(self.name(), "display_id").expect("desktop selector"),
                 "session": schema::session_schema(),
                 "screenshot_out_file": {"type": "string", "description": "Write the screenshot (PNG, or \
                     JPEG with screenshot_format:\"jpeg\") here instead of base64."},
@@ -1011,7 +1024,10 @@ impl Operation {
                     Macos => "CGWindowID to verify as the focused, frontmost window. Omit to activate the app only.",
                 })},
             }),
-            ListApps => json!({}),
+            ListApps => {
+                use cua_driver_contract::ToolInput;
+                cua_driver_contract::AppDiscoveryInput::input_schema()["properties"].take()
+            }
             Launch => json!({
                 "name": {"type": "string", "description": (match platform {
                     Linux => "App name or command to launch. Tried as a direct command first, then matched \
@@ -1032,12 +1048,12 @@ impl Operation {
                     Macos => "App bundle identifier, e.g. com.apple.calculator. Preferred over name.",
                 })},
                 "urls": (match platform {
-                    Linux => json!({"type": "array", "items": {"type": "string"}, "description": "URLs to open via xdg-open."}),
+                    Linux => json!({"type": "array", "items": {"type": "string"}, "description": "HTTP(S) URLs alone open in the OS default browser. Other targets use xdg-open."}),
                     Windows => json!({"type": "array", "items": {"type": "string"},
                         "description": "URLs to open in the default browser via ShellExecuteEx (no activation)."}),
                     Macos => json!({"type": "array", "items": {"type": "string"},
-                        "description": "Optional file paths or URLs to open with the app (e.g. a folder path \
-                        for Finder)."}),
+                        "description": "HTTP(S) URLs alone open in the OS default browser. With an app, pass URLs \
+                        or file paths (e.g. a folder for Finder)."}),
                 }),
                 "additional_arguments": (match platform {
                     Linux => json!({"type": "array", "items": {"type": "string"},
@@ -1339,6 +1355,13 @@ fn desktop_schema_matches_the_typed_contract_fields() {
         let live = Desktop.definition(platform);
         let accepted = fields(&live.input_schema);
         assert_eq!(accepted, fields(&contract), "{platform:?}");
+        assert_eq!(
+            live.input_schema["properties"]["display_id"],
+            contract["properties"]["display_id"]
+        );
+        assert!(!live.input_schema["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|v| v == "display_id")));
         assert!(!accepted.contains("pid") && !accepted.contains("window_id"));
         assert!(live.read_only && !live.destructive && !live.idempotent && !live.open_world);
     }

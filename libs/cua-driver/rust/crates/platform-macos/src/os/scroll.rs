@@ -14,7 +14,6 @@ use super::{
     key_scope::{acquire_key_scope, window_keyboard_action, KeyScopeHints},
     px_frame,
     refuse::{bad_argument, needs_window},
-    screen,
     text::is_chromium_identity,
     Native,
 };
@@ -136,12 +135,10 @@ impl Native {
 
     async fn scroll_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
-        let point = input
+        let (x, y) = input
             .point
             .ok_or_else(|| bad_argument("a desktop scroll needs x and y"))?;
         // Pixels mean nothing before the session has seen the desktop.
-        input.call.require_desktop_state("scroll")?;
-        let (x, y) = screen::desktop_screenshot_point(&input.call, point.0, point.1);
         cover::check("scroll", &input.call, vec![(x, y)]).await?;
         let (delta_y, delta_x) = wheel_delta(&input.action);
         let (prompt, amount) = (input.call.prompt, input.action.amount);
@@ -306,7 +303,7 @@ impl Native {
         } else if let Some((x, y)) = input.point {
             let window = aim.window.ok_or_else(needs_window)?;
             let ratio = self.screenshot_scale(&input.call, pid, Some(window))?;
-            let (frame, _) = px_frame::resolve_or_refuse(pid, window).await?;
+            let (frame, _) = px_frame::resolve_for(input.call.delivery, pid, window).await?;
             let (screen, local) = frame.to_screen(x * ratio, y * ratio);
             Some(Aim::in_window(window, screen, local))
         } else {

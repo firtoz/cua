@@ -72,7 +72,11 @@ impl FromStr for CaptureId {
         let (namespace, sequence) = value
             .split_once('_')
             .ok_or(CaptureIdParseError::InvalidFormat)?;
-        if namespace.len() != 32 || sequence.len() != 16 {
+        // Digits only: the byte offsets below would otherwise split a wider
+        // character, and from_str_radix also accepts a sign.
+        let hex =
+            |text: &str, len| text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex(namespace, 32) || !hex(sequence, 16) {
             return Err(CaptureIdParseError::InvalidFormat);
         }
         let mut namespace_bytes = [0_u8; 16];
@@ -118,7 +122,11 @@ pub enum CaptureTarget {
         pid: u32,
         window_id: u64,
     },
-    PrimaryDesktop,
+    Desktop {
+        display_id: String,
+        /// Global input position of the full frame, before any region crop.
+        origin: (i32, i32),
+    },
     /// Viewport pixels never authorize native window or desktop input.
     BrowserTab {
         target_id: String,
@@ -126,9 +134,35 @@ pub enum CaptureTarget {
     },
 }
 
+impl From<crate::os::WindowTarget> for CaptureTarget {
+    fn from(window: crate::os::WindowTarget) -> Self {
+        Self::Window {
+            pid: window.pid.0,
+            window_id: window.window.0,
+        }
+    }
+}
+
 impl CaptureTarget {
+    pub(crate) fn desktop(display_id: &str, origin: (i32, i32)) -> Self {
+        Self::Desktop {
+            display_id: display_id.into(),
+            origin,
+        }
+    }
+
+    pub(crate) fn origin(&self) -> (i32, i32) {
+        match self {
+            Self::Desktop { origin, .. } => *origin,
+            _ => (0, 0),
+        }
+    }
+
     fn validate(&self) -> Result<(), CaptureStoreError> {
         match self {
+            Self::Desktop { display_id, .. } if display_id.trim().is_empty() => {
+                Err(CaptureStoreError::InvalidTarget)
+            }
             Self::Window { pid, window_id } if *pid == 0 || *window_id == 0 => {
                 Err(CaptureStoreError::InvalidTarget)
             }
@@ -1134,19 +1168,13 @@ impl CaptureService {
         let binding = self.session_binding(session)?;
         let encoded_dimensions = EncodedScreenshotDimensions::new(encoded.0, encoded.1)?;
         let native_action_dimensions = NativeActionDimensions::new(native.0, native.1)?;
+        let transform = region.transform(target.origin(), (encoded.0.into(), encoded.1.into()))?;
         let id = self.publish(CapturePublication {
             png_bytes: png,
             target,
             encoded_dimensions,
             native_action_dimensions,
-            screenshot_to_action: ScreenshotToActionTransform::new(
-                region.width / f64::from(encoded.0),
-                0.,
-                0.,
-                region.height / f64::from(encoded.1),
-                region.x,
-                region.y,
-            )?,
+            screenshot_to_action: transform,
             session_id: binding.session_id().into(),
             session_generation: binding.session_generation(),
         })?;
@@ -1158,7 +1186,7 @@ impl CaptureService {
     pub fn admit_pixels(
         &self,
         call: &crate::command::Call,
-        window: Option<crate::os::WindowTarget>,
+        target: CaptureTarget,
         native: (u32, u32),
         point: (f64, f64),
         path: &[(f64, f64)],
@@ -1169,13 +1197,6 @@ impl CaptureService {
                 .capture_id
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing capture id"))?;
-            let target = match window {
-                Some(target) => CaptureTarget::Window {
-                    pid: target.pid.0,
-                    window_id: target.window.0,
-                },
-                None => CaptureTarget::PrimaryDesktop,
-            };
             let request = CaptureActionRequest {
                 binding: self.session_binding(call.session())?,
                 capture_id: id.parse()?,
@@ -1322,7 +1343,9 @@ mod tests {
         InvalidMappedPoint, InvalidScreenshotPoint, Lookup, NativeActionFrameMismatch,
     };
     use CaptureLookupError::{Expired, GenerationMismatch, TargetMismatch, Unknown};
-    use CaptureTarget::PrimaryDesktop as DESKTOP;
+    fn desktop() -> CaptureTarget {
+        CaptureTarget::desktop("primary", (0, 0))
+    }
 
     const WINDOW: CaptureTarget = CaptureTarget::Window {
         pid: 42,
@@ -1504,7 +1527,7 @@ mod tests {
             tiny_1.len(),
             tiny_2.len()
         );
-        let target = DESKTOP;
+        let target = desktop();
         let publish_huge = |service: &CaptureService, session: &str| {
             service
                 .publish(CapturePublication {
@@ -1589,7 +1612,7 @@ mod tests {
         let owner = binding(1, "session-a", 1);
         let sample = png(2, 2, 1);
         let sample_len = sample.len();
-        let id = store_as(&registry, sample, DESKTOP, &owner)
+        let id = store_as(&registry, sample, desktop(), &owner)
             .expect("store must reset stale total_bytes instead of spinning forever");
         assert!(registry.read_for_perception(id, &owner).is_ok());
         assert_eq!(registry.lock_inner().total_bytes, sample_len);
@@ -1624,7 +1647,7 @@ mod tests {
     #[test]
     fn rejects_invalid_png_dimensions_target_and_transform_before_storage() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
-        let target = DESKTOP;
+        let target = desktop();
         assert_eq!(
             service.publish(publication(
                 b"not a png".to_vec(),
@@ -1666,7 +1689,7 @@ mod tests {
     fn a_cut_off_png_is_refused_exactly_where_a_full_decode_refuses_it() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
         let publish =
-            |bytes: &[u8]| service.publish(publication(bytes.to_vec(), DESKTOP, "session-a", 1));
+            |bytes: &[u8]| service.publish(publication(bytes.to_vec(), desktop(), "session-a", 1));
         let whole = png(2, 2, 42);
         for len in 0..=whole.len() {
             let cut = &whole[..len];
@@ -1720,7 +1743,7 @@ mod tests {
         let bytes = png(2, 2, 42);
         let expected = Sha256::digest(&bytes);
         let id = service
-            .publish(publication(bytes, DESKTOP, "session-a", 1))
+            .publish(publication(bytes, desktop(), "session-a", 1))
             .unwrap();
         let first = service.read_for_perception(id, &owner).unwrap();
         assert!(first.0.png.digest.get().is_none(), "publication hashed it");
@@ -1732,7 +1755,7 @@ mod tests {
         );
 
         let admission = service
-            .admit_action(action_request(id, owner, DESKTOP, (2, 2)))
+            .admit_action(action_request(id, owner, desktop(), (2, 2)))
             .unwrap();
         assert_eq!(admission.digest(), first.digest());
     }
@@ -1740,7 +1763,7 @@ mod tests {
     #[test]
     fn rejects_pngs_before_decode_when_dimensions_or_allocation_exceed_limits() {
         let bytes = png(2, 2, 1);
-        let target = DESKTOP;
+        let target = desktop();
 
         let mut dimension_config = config(2, 10_000);
         dimension_config.max_encoded_width = 1;
@@ -1776,7 +1799,7 @@ mod tests {
         let point = capture.screenshot_to_action().apply(1.0, 1.0);
         assert_eq!(point, (5.0 / 3.0, 1.5));
         // No session, no action to come.
-        let anonymous = service.register(None, DESKTOP, bytes, (3, 2), (3, 2));
+        let anonymous = service.register(None, desktop(), bytes, (3, 2), (3, 2));
         assert_eq!(anonymous, Err(CaptureStoreError::InvalidBinding));
     }
 
@@ -1798,7 +1821,7 @@ mod tests {
     fn downscaled_capture_keeps_encoded_and_native_action_dimensions_distinct() {
         let service = CaptureService::new(config(2, 10_000)).unwrap();
         let owner = service.binding("session-a", 1).unwrap();
-        let target = DESKTOP;
+        let target = desktop();
         let id = service
             .publish(CapturePublication {
                 native_action_dimensions: NativeActionDimensions::new(4, 6).unwrap(),
@@ -1844,7 +1867,7 @@ mod tests {
         );
         assert_eq!(
             service
-                .with_batch_image(id, &owner, DESKTOP, async {})
+                .with_batch_image(id, &owner, desktop(), async {})
                 .await,
             Err(CaptureLookupError::TargetMismatch)
         );
@@ -1868,7 +1891,7 @@ mod tests {
                     .admit_action(action_request(id, foreign, WINDOW, (2, 2)))
                     .is_err());
                 assert!(service
-                    .admit_action(action_request(id, owner.clone(), DESKTOP, (2, 2)))
+                    .admit_action(action_request(id, owner.clone(), desktop(), (2, 2)))
                     .is_err());
                 assert!(service
                     .admit_action(action_request(id, owner.clone(), WINDOW, (3, 2)))
@@ -1926,7 +1949,7 @@ mod tests {
     fn preview_leaves_the_capture_unspent_until_it_is_admitted() {
         let service = CaptureService::new(config(2, 10_000)).unwrap();
         let owner = service.binding("session-a", 1).unwrap();
-        let target = DESKTOP;
+        let target = desktop();
         let id = service
             .publish(publication(png(2, 2, 1), target.clone(), "session-a", 1))
             .unwrap();
@@ -1958,7 +1981,7 @@ mod tests {
                 0.0,
             )
             .unwrap(),
-            ..publication(png(3, 2, 1), DESKTOP, "session-a", 1)
+            ..publication(png(3, 2, 1), desktop(), "session-a", 1)
         };
         assert_eq!(
             service.publish(capture),
@@ -1970,7 +1993,7 @@ mod tests {
     fn perception_read_refusals_are_specific() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
         let owner = service.binding("session-a", 1).unwrap();
-        let id = publish_sample(&service, &owner, DESKTOP, 1);
+        let id = publish_sample(&service, &owner, desktop(), 1);
         assert_eq!(
             service
                 .read_for_perception(unknown_id(), &owner)
@@ -2005,7 +2028,7 @@ mod tests {
         ] {
             refuse(id, &stranger, WINDOW, (2, 2), Lookup(GenerationMismatch));
         }
-        refuse(id, &owner, DESKTOP, (2, 2), Lookup(TargetMismatch));
+        refuse(id, &owner, desktop(), (2, 2), Lookup(TargetMismatch));
         refuse(id, &owner, WINDOW, (3, 2), NativeActionFrameMismatch);
         // Neither a stale target nor a foreign caller spends the owner's frame.
         service.retire_capture(id, &owner).unwrap();
@@ -2041,8 +2064,8 @@ mod tests {
         // then target, then current dimensions, and only then the point.
         let id = publish();
         for (who, target, expected) in [
-            (&stranger, DESKTOP, Lookup(GenerationMismatch)),
-            (&owner, DESKTOP, Lookup(TargetMismatch)),
+            (&stranger, desktop(), Lookup(GenerationMismatch)),
+            (&owner, desktop(), Lookup(TargetMismatch)),
             (&owner, WINDOW, NativeActionFrameMismatch),
         ] {
             let mut request = action_request(id, who.clone(), target, (3, 2));
@@ -2065,7 +2088,7 @@ mod tests {
         // an admitted point between the last pixel centre and the edge.
         let service = CaptureService::new(config(2, 10_000)).unwrap();
         let owner = service.binding("session-a", 1).unwrap();
-        let target = DESKTOP;
+        let target = desktop();
         let id = service
             .publish(CapturePublication {
                 screenshot_to_action: ScreenshotToActionTransform::new(
@@ -2113,12 +2136,12 @@ mod tests {
     fn encoded_pixel_edges_are_half_open_and_refuse_without_consuming() {
         let service = CaptureService::new(config(2, 10_000)).unwrap();
         let owner = service.binding("edge", 1).unwrap();
-        let id = publish_sample(&service, &owner, DESKTOP, 1);
+        let id = publish_sample(&service, &owner, desktop(), 1);
         let at = |x, y| {
             service.admit_action(CaptureActionRequest {
                 screenshot_x: x,
                 screenshot_y: y,
-                ..action_request(id, owner.clone(), DESKTOP, (2, 2))
+                ..action_request(id, owner.clone(), desktop(), (2, 2))
             })
         };
         for (x, y) in [(2., 0.5), (0.5, 2.), (-0.1, 0.), (0., -0.1)] {
@@ -2133,7 +2156,7 @@ mod tests {
     fn bounded_maintenance_releases_expired_png_without_lookup_or_store() {
         let (service, clock) = clocked(config(2, 10_000));
         let owner = service.binding("session-a", 1).unwrap();
-        let id = publish_sample(&service, &owner, DESKTOP, 1);
+        let id = publish_sample(&service, &owner, desktop(), 1);
         let bytes = service.read_for_perception(id, &owner).unwrap().png_bytes();
         let weak_bytes = Arc::downgrade(&bytes);
         let byte_len = bytes.len();
@@ -2166,7 +2189,7 @@ mod tests {
             let owner = service.binding("session-a", 1).unwrap();
             let store = || {
                 service
-                    .publish(publication(sample.clone(), DESKTOP, "session-a", 1))
+                    .publish(publication(sample.clone(), desktop(), "session-a", 1))
                     .unwrap()
             };
             let (first, second, third) = (store(), store(), store());
@@ -2191,7 +2214,7 @@ mod tests {
         let registry =
             CaptureService::with_clock(config(4, 10_000), Arc::new(ManualClock::default()))
                 .unwrap();
-        let target = DESKTOP;
+        let target = desktop();
         let first = binding(1, "same-label", 1);
         let second = binding(1, "same-label", 2);
         let other_runtime = binding(2, "same-label", 1);
@@ -2268,9 +2291,9 @@ mod tests {
     fn invalid_action_point_does_not_consume_capture() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
         let owner = service.binding("session-a", 1).unwrap();
-        let id = publish_sample(&service, &owner, DESKTOP, 5);
+        let id = publish_sample(&service, &owner, desktop(), 5);
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut request = action_request(id, owner.clone(), DESKTOP, (2, 2));
+            let mut request = action_request(id, owner.clone(), desktop(), (2, 2));
             request.screenshot_x = invalid;
             assert_eq!(
                 service.admit_action(request).unwrap_err(),
@@ -2292,6 +2315,10 @@ mod tests {
             "capture_deadbeef_000000000000000f",
             "capture_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz_000000000000000f",
             "capture_abababababababababababababababab_0_f",
+            // 32 bytes, but the second one is inside a character.
+            "capture_a\u{20ac}abababababababababababababab_000000000000000f",
+            "capture_+bababababababababababababababab_000000000000000f",
+            "capture_abababababababababababababababab_+00000000000000f",
         ] {
             assert_eq!(
                 invalid.parse::<CaptureId>().unwrap_err(),
@@ -2321,7 +2348,7 @@ mod tests {
     fn poisoned_store_recovers_frames_and_generations_without_panicking_or_underflowing() {
         let service = Arc::new(CaptureService::new(config(2, 10_000)).unwrap());
         let owner = service.binding("poisoned", 1).unwrap();
-        let id = publish_sample(&service, &owner, DESKTOP, 1);
+        let id = publish_sample(&service, &owner, desktop(), 1);
         let poisoned_registry = service.clone();
         assert!(std::thread::spawn(move || {
             let mut inner = poisoned_registry.inner.lock().unwrap();
@@ -2404,7 +2431,7 @@ mod tests {
         let (service, clock) = clocked(config(4, 10_000));
         let args = serde_json::json!({"session": "predict"});
         let binding = service.session_binding(args["session"].as_str()).unwrap();
-        let publish = || publish_sample(&service, &binding, DESKTOP, 1);
+        let publish = || publish_sample(&service, &binding, desktop(), 1);
         let with_capture = |id: &str, session: Option<&str>| {
             let mut value = serde_json::json!({"capture_id": id, "x": 0, "y": 0});
             if let Some(session) = session {
@@ -2416,7 +2443,7 @@ mod tests {
             service.admit_action(CaptureActionRequest {
                 screenshot_x: 0.,
                 screenshot_y: 0.,
-                ..action_request(id, binding.clone(), DESKTOP, (2, 2))
+                ..action_request(id, binding.clone(), desktop(), (2, 2))
             })
         };
 

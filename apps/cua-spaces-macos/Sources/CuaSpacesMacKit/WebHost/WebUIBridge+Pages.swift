@@ -51,7 +51,7 @@ extension WebUIBridge {
         case "links.list":
             return ["links": try await model.backend.links().map { BridgeValue.encode($0) }] as [String: Any]
         case "links.create":
-            let ttl = (args["ttlSeconds"] as? NSNumber).map { $0.uint32Value }
+            let ttl: UInt32? = Self.count(args["ttlSeconds"])
             // A public TCP share (Labs): a TCP service in a Space at a public address (agents and the CLI ask for them).
             if args["tcp"] as? Bool == true {
                 let options = TcpShareOptions(
@@ -81,7 +81,7 @@ extension WebUIBridge {
             return BridgeValue.encode(try await model.backend.setShareSettings(ShareSettingsRow(
                 landing: ["only_my_cloud", "allow_relay"].contains(landing) ? landing : "auto",
                 relayFallback: s["relayFallback"] as? Bool ?? true,
-                dailyCapMib: (s["dailyCapMib"] as? NSNumber)?.uint64Value ?? 0,
+                dailyCapMib: Self.count(s["dailyCapMib"]) ?? 0,
                 defaultAllow: s["defaultAllow"] as? [String] ?? [],
                 approveAgentShares: s["approveAgentShares"] as? Bool ?? true,
                 alwaysAllowSpaces: s["alwaysAllowSpaces"] as? [String] ?? [],
@@ -620,6 +620,14 @@ extension WebUIBridge {
                 out["answer"] = a
             }
             if let session = args["toSession"] as? NSNumber { out["to_session"] = session }
+            // What the person has open, sent with their message.
+            if let view = args["view"] as? [String: Any], let kind = view["kind"] as? String {
+                var v: [String: Any] = ["kind": kind]
+                for (key, name) in [("app", "app"), ("title", "title"), ("windowId", "window_id")] {
+                    if let value = view[key] as? String, !value.isEmpty { v[name] = value }
+                }
+                out["view"] = v
+            }
             return ("thread_post", out)
         case "thread.members":
             // The Agents tab asks for each agent's DM summary too (CUA-2266).
@@ -643,6 +651,7 @@ extension WebUIBridge {
             out["name"] = name
             out["agent"] = harness
             if let model = args["model"] as? String, !model.isEmpty { out["model"] = model }
+            if let effort = args["effort"] as? String, !effort.isEmpty { out["effort"] = effort }
             if let standby = args["standby"] as? Bool { out["standby"] = standby }
             if let brief = args["brief"] as? String, !brief.isEmpty { out["brief"] = brief }
             return ("agent_add", out)
@@ -835,7 +844,7 @@ extension WebUIBridge {
         func ms(_ k: String) -> UInt64? {
             guard let n = s[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue >= 0,
                   n.doubleValue == n.doubleValue.rounded() else { return nil }
-            return n.uint64Value
+            return count(n)
         }
         func variant(_ k: String) -> String? {
             guard let v = s[k] as? String, v.count <= 64,
@@ -1058,7 +1067,7 @@ extension WebUIBridge {
                 return Self.dataURL(await sources.hostIcon(try string(icon, "path")))
             case "guest":
                 let request = SpaceAppIconRequest(appName: icon["appName"] as? String ?? "", appId: icon["appId"] as? String ?? "",
-                                                  pid: (icon["pid"] as? NSNumber)?.uint32Value ?? 0)
+                                                  pid: Self.count(icon["pid"]) ?? 0)
                 return Self.dataURL(await model.backend.appIcons(id: try spaceId(args), requests: [request]).first ?? nil)
             default:
                 return NSNull()
@@ -1067,18 +1076,20 @@ extension WebUIBridge {
             let t = try object(args, "thumbnail")
             switch t["kind"] as? String {
             case "host-window":
-                guard let id = (t["windowId"] as? NSNumber)?.uint32Value else { throw Failure.badArgs("windowId") }
+                guard let id: UInt32 = Self.count(t["windowId"]) else { throw Failure.badArgs("windowId") }
                 let sources = TeleportPickerSources.live(teleport: model.backend.teleportHandle(), space: nil)
                 return Self.dataURL(await sources.hostThumbnail(id))
             case "guest-window":
                 let (teleport, space) = try await teleportContext(args)
-                let epoch = (t["epoch"] as? NSNumber)?.uint64Value ?? 0
+                let epoch: UInt64 = Self.count(t["epoch"]) ?? 0
                 let sources = TeleportPickerSources.live(teleport: teleport, space: space)
                 return Self.dataURL(await sources.guestThumbnail(try string(t, "windowId"), epoch))
             default:
                 return NSNull()
             }
         case "teleport.plan":
+            let files = args["files"] as? [String] ?? []
+            try checkOffered(files)
             let planKey = try spaceId(args)
             let asked = UUID()
             teleportPlanning[planKey] = asked
@@ -1100,7 +1111,7 @@ extension WebUIBridge {
                 }
             }
             let plan = try await teleport.plan(app: sdk, space: space, options: TeleportPlanOptions(
-                moves: move, files: args["files"] as? [String] ?? [], stateItems: nil,
+                moves: move, files: files, stateItems: nil,
                 sensitiveGroups: groups, scope: nil, launch: true))
             let view = appTeleportPlan(plan: plan)
             // One a later ask overtook is dropped: the page shows that one.

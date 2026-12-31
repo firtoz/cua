@@ -94,13 +94,11 @@ pub(crate) fn window_of(pid: u32) -> PidWindow {
 }
 
 /// Override-redirect windows include unrelated overlays, even unnamed
-/// screen-sized ones. A missing `_NET_WM_PID` is looked up via XRes before a
-/// popup counts as the app's.
+/// screen-sized ones. The popup may name its owner on a child only, and a
+/// sandboxed app names itself by a PID of its own namespace, so a popup that
+/// does not name `pid` is looked up via XRes before it counts as another's.
 fn is_popup_of(x: &X, popup: &PopupWindow, pid: u32) -> bool {
-    match popup.pid {
-        Some(owner) => owner == pid,
-        None => x11::window_belongs_to_pid_on(&x.conn, popup.window, pid),
-    }
+    popup.pid == Some(pid) || x11::window_belongs_to_pid_on(&x.conn, popup.window, pid)
 }
 
 fn refused(pid: u32, id: u64, code: RefusalCode, why: impl Into<Cow<'static, str>>) -> Refusal {
@@ -307,6 +305,36 @@ pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
         .into()
 }
 
+/// A filtered read cannot fall back to a crop of the unfiltered desktop.
+pub(crate) fn isolated(window: &Window, request: ShotRequest) -> Result<WindowShot, Refusal> {
+    use cua_driver_core::CaptureFilter;
+    let (pid, id) = (window.target.pid.0, window.target.window.0);
+    let (pixels, extent) = if desktop() == crate::desktop::Desktop::X11 {
+        let filter = CaptureFilter {
+            include_window_ids: vec![id],
+            ..Default::default()
+        };
+        let (frame, extent) =
+            crate::capture::filtered_x11(&filter, Some((pid, id))).map_err(|error| {
+                CaptureFilter::unavailable(format!("Cannot isolate X11 window: {error}"))
+            })?;
+        (RawCapture::whole(frame)?, Extent::At(extent))
+    } else {
+        // Only the verified compositor preview binds pixels to a window
+        // without an output-crop fallback.
+        let capture = wayland::preview_window(id, pid, request.cap).ok_or_else(|| {
+            CaptureFilter::unavailable("No isolated Wayland window capture is available")
+        })?;
+        (capture, Extent::Unplaced)
+    };
+    Ok(WindowShot {
+        pixels,
+        extent,
+        composited: false,
+        overlay: None,
+    })
+}
+
 fn take(window: &Window, request: ShotRequest) -> anyhow::Result<WindowShot> {
     let (pid, id) = (window.target.pid.0, window.target.window.0);
     #[cfg(feature = "kwin-mvp")]
@@ -391,7 +419,7 @@ pub(crate) fn facts(window: &Window) -> WindowFacts {
         frame: info.map(|w| Frame::Pixels(w.x, w.y, w.width, w.height)),
         scale: match window.x11 {
             Some(_) => Some(1.0),
-            None => wayland::desktop_layout()
+            None => wayland::desktop_layout(false)
                 .ok()
                 .flatten()
                 .map(|layout| layout.frame.scale),

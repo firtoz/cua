@@ -7,6 +7,7 @@
 mod element;
 mod hit_test;
 pub(super) mod link;
+mod press;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +21,6 @@ use super::{
     pixel_route::{self, PixelClickRoute},
     px_frame,
     refuse::{bad_argument, input_failed},
-    screen,
     timing::Steps,
     Native,
 };
@@ -45,6 +45,7 @@ use cua_driver_core::{
     element_token::ResolvedElement,
     interactive_input::PointerButton,
     os::{Aimed, Attempt, Click, DeliveryOutcome, Input, Refusal},
+    security_prompt::PromptInput,
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use element::{
@@ -424,6 +425,12 @@ impl Native {
         let (aim, mut snapshot) = self
             .aim_at_pixel(&input.call, pid, window_id, point, debug_image, steps)
             .await?;
+        if input.call.prompt == PromptInput::Decline {
+            let (x, y) = aim.screen;
+            spawn_blocking(move || crate::security_prompt::prove_press_at(pid, window_id, x, y))
+                .await
+                .map_err(Refusal::task)??;
+        }
         let mut under_point = None;
         if let Some(wid) = window_id.filter(|_| !foreground) {
             if snapshot.on_screen().as_deref().is_none() {
@@ -465,12 +472,7 @@ impl Native {
     /// Click a point of the desktop screenshot, whatever window is there.
     async fn desktop_click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let call = &input.call;
-        let (shot_x, shot_y) = input.point.expect("desktop click requires a point");
-        let (x, y) = if call.capture_id.is_some() {
-            input.admit_pixels(self, false, &[]).await?.point()
-        } else {
-            screen::desktop_screenshot_point(call, shot_x, shot_y)
-        };
+        let (x, y) = input.desktop_point(self).await?;
         let Click {
             button,
             count,
@@ -556,7 +558,7 @@ impl Native {
                 let target = WindowTarget::new(pid as u32, wid.into());
                 self.state
                     .captures
-                    .admit_pixels(call, Some(target), frame.native_size, (x, y), &[], false)?
+                    .admit_pixels(call, target.into(), frame.native_size, (x, y), &[], false)?
                     .point()
             } else {
                 (x, y)
@@ -642,13 +644,7 @@ impl Native {
             let lookup_ms = AtomicU64::new(u64::MAX);
             let lookup = async {
                 let lookup_started = Instant::now();
-                let resolved =
-                    match px_frame::resolve_or_refuse_within(pid, wid, Some(deadline)).await {
-                        crate::event_cache::Bounded::Ready(res) => res,
-                        crate::event_cache::Bounded::TimedOut => {
-                            Err(gate::windowserver_timeout_refusal(pid, wid))
-                        }
-                    };
+                let resolved = px_frame::resolve_or_refuse_within(pid, wid, deadline).await;
                 lookup_ms.store(
                     lookup_started.elapsed().as_millis() as u64,
                     Ordering::Release,

@@ -19,6 +19,8 @@ use serde_json::json;
 #[path = "support/fake_hetzner.rs"]
 mod fake_hetzner;
 use fake_hetzner::{S, handle};
+#[path = "support/redirect.rs"]
+mod redirect;
 
 #[derive(Default)]
 struct MemStore(Mutex<Option<String>>);
@@ -1017,4 +1019,60 @@ mod sealed {
             c.next
         );
     }
+}
+
+/// A connect or test in flight holds a token that may be of another project,
+/// where this link's machines read as gone: calls for the existing link must
+/// not use it (a delete would "succeed" and leave the server billing).
+#[tokio::test]
+async fn a_token_being_checked_is_not_used_by_other_calls() {
+    let (h, s, store) = start().await;
+    *store.0.lock().unwrap() = Some("saved".into());
+    let c = conn(&h);
+    let made = h
+        .provision(&c, &spec("cua-hetzner-aaaa", "owner1"))
+        .await
+        .unwrap();
+    s.lock().unwrap().tokens.clear();
+
+    h.stage_secret(&target(Some("other-project")));
+    assert!(h.describe(&c, &made[0]).await.unwrap().is_some());
+    h.list_owned(&c, "owner1").await.unwrap();
+    h.delete(&c, &made[0], "owner1").await.unwrap();
+    let used = std::mem::take(&mut s.lock().unwrap().tokens);
+    assert!(
+        !used.is_empty() && used.iter().all(|t| t == "Bearer saved"),
+        "{used:?}"
+    );
+    // Sealing this device's own token never takes the one being checked.
+    let own = h.local_secret(&target(None)).unwrap();
+    assert_eq!(own.expose(), "saved");
+    // The checks themselves do use it.
+    assert!(h.test(&c).await.ok());
+    let used = s.lock().unwrap().tokens.clone();
+    assert!(
+        !used.is_empty() && used.iter().all(|t| t == "Bearer other-project"),
+        "{used:?}"
+    );
+}
+
+/// A create's body holds the new machine's token: a redirect of it is a
+/// refusal, never followed.
+#[tokio::test]
+async fn a_create_never_follows_a_redirect() {
+    let cloud = axum::Router::new()
+        .fallback(handle)
+        .with_state(S::default());
+    let (url, redirected, got) =
+        redirect::redirecting(cloud, axum::http::Method::POST, "/servers").await;
+    let store = Arc::new(MemStore::default());
+    store.save("tok").unwrap();
+    let h = Hetzner::with_endpoint(&format!("{url}/v1"), store, None)
+        .with_poll(std::time::Duration::from_millis(10));
+    let made = h
+        .provision(&conn(&h), &spec("cua-hetzner-aaaa", "owner1"))
+        .await;
+    assert!(made.is_err());
+    assert!(*redirected.lock().unwrap() > 0);
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
 }

@@ -197,3 +197,49 @@ func readAll(_ fd: Int32) -> Data {
     let port = UInt16(bigEndian: addr.sin_port)
     #expect(throws: (any Error).self) { try Sockets.listenLoopback(port) }
 }
+
+@Test func logsAreReadableByTheirOwnerOnly() throws {
+    let path = NSTemporaryDirectory() + "cua-vz-log-\(UUID().uuidString)"
+    let older = path + ".1"
+    defer {
+        unlink(path)
+        unlink(older)
+    }
+    // One an earlier version left readable by others.
+    #expect(FileManager.default.createFile(
+        atPath: path, contents: Data("old\n".utf8), attributes: [.posixPermissions: 0o644]))
+    let fd = try Sockets.openLog(path)
+    defer { close(fd) }
+    #expect(Sockets.writeAll(fd, Data("new\n".utf8)))
+    var st = stat()
+    #expect(fstat(fd, &st) == 0)
+    #expect(st.st_mode & 0o777 == 0o600)
+    #expect(try String(contentsOfFile: path, encoding: .utf8) == "old\nnew\n")
+    // Nor is the older copy the size limit makes.
+    #expect(copyfile(path, older, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE)) == 0)
+    #expect(stat(older, &st) == 0)
+    #expect(st.st_mode & 0o777 == 0o600)
+}
+
+@Test func aSavedMachineIdentifierIsNeverReplaced() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cua-vz-id-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("machine-id")
+    let fresh = { Data("new".utf8) }
+
+    // A restore needs the identifier its checkpoint was taken with.
+    #expect(throws: (any Error).self) { _ = try MachineID.load(file, restoring: true, create: fresh) }
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+
+    // The first boot makes one; later boots and restores read it.
+    #expect(try MachineID.load(file, restoring: false) { Data("saved".utf8) } == Data("saved".utf8))
+    #expect(try MachineID.load(file, restoring: false, create: fresh) == Data("saved".utf8))
+    #expect(try MachineID.load(file, restoring: true, create: fresh) == Data("saved".utf8))
+
+    // One that cannot be read is an error, not a missing one.
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+    #expect(throws: (any Error).self) { _ = try MachineID.load(file, restoring: false, create: fresh) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    #expect(try Data(contentsOf: file) == Data("saved".utf8))
+}

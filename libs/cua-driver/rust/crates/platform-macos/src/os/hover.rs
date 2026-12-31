@@ -9,7 +9,6 @@ use super::{
     foreground::{Front, Guard},
     px_frame,
     refuse::bad_argument,
-    screen::desktop_screenshot_point,
     text::{is_chromium_identity, BROWSER_PAGE},
     window_target::native_window_id,
     Native,
@@ -53,7 +52,6 @@ impl Native {
     async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (x, y) = input.point.ok_or_else(no_point)?;
-        let (x, y) = desktop_screenshot_point(&input.call, x, y);
         cover::check("hover", &input.call, vec![(x, y)]).await?;
         let moved = spawn_blocking(move || {
             input::mouse::move_cursor_desktop(x, y).map_err(failed)?;
@@ -74,7 +72,7 @@ impl Native {
         };
         let pid = input.pid as i32;
         let ratio = self.screenshot_scale(&input.call, pid, Some(id))?;
-        let (frame, _) = px_frame::resolve_or_refuse(pid, id).await?;
+        let (frame, _) = px_frame::resolve_for(input.call.delivery, pid, id).await?;
         let (screen, local) = frame.to_screen(x * ratio, y * ratio);
         px_frame::refuse_outside(id, local, &frame.bounds)?;
         Ok(HoverAim::Window {

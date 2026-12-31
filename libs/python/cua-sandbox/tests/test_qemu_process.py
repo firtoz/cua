@@ -151,7 +151,8 @@ def test_a_real_process_is_verified_and_stopped(monkeypatch, tmp_path):
             real_kill(pid, sig)
 
         monkeypatch.setattr(process_mod.os, "kill", kill)
-        monkeypatch.setattr(process_mod.time, "sleep", lambda _s: child.wait(timeout=10))
+        # Without a timeout: Popen.wait(timeout=...) itself calls time.sleep.
+        monkeypatch.setattr(process_mod.time, "sleep", lambda _s: child.wait())
         processes.stop("vm")
         child.wait(timeout=10)
         assert sent == [(child.pid, signal.SIGTERM)] and child.returncode == -signal.SIGTERM
@@ -215,7 +216,7 @@ async def test_list_checks_the_pidfile(monkeypatch, tmp_path):
     host = Host(tmp_path)
     host.launch("up", 100)
     monkeypatch.setattr(sandbox_state, "list_all", lambda: states)
-    monkeypatch.setattr(sandbox_state, "update", lambda *a, **k: None)
+    monkeypatch.setattr(sandbox_state, "mark_stopped", lambda seen: "stopped")
     monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_processes", lambda self: host)
     listed = {s["name"]: s["status"] for s in await QEMUBaremetalRuntime().list()}
     assert listed == {"up": "running", "down": "stopped", "a b": "running"}

@@ -14,10 +14,15 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+mod browser_tabs;
+pub use browser_tabs::*;
+mod ambient;
+pub use ambient::*;
 pub mod compatibility;
 pub mod cursor;
 mod cursor_tools;
 mod desktop;
+pub use desktop::capture_filter_schema;
 mod inputs;
 mod outputs;
 mod session;
@@ -113,7 +118,11 @@ pub const ACTION_RESULT_TOOLS: &[&str] = &[
 pub fn remote_tool(name: &str) -> bool {
     matches!(
         name,
-        "get_desktop_state"
+        "active_context"
+            | "browser_window_tabs"
+            | "select_browser_tab"
+            | "screen_lock"
+            | "get_desktop_state"
             | "list_windows"
             | "get_window_state"
             | "click"

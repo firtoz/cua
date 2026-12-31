@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 import struct
@@ -10,10 +11,13 @@ import sys
 import tempfile
 import threading
 import time
+from io import BytesIO
 
 import pytest
-from cua_sandbox.transport import vncssh
+from cua_sandbox.transport import _vnc, vncssh
+from cua_sandbox.transport.base import convert_screenshot
 from cua_sandbox.transport.vnc import VNCTransport
+from PIL import Image
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -41,7 +45,14 @@ class RfbServer:
                 return
             threading.Thread(target=self._serve, args=(sock,), daemon=True).start()
 
+    def paint(self) -> None:
+        """Send the screen to the last client."""
+        rect = struct.pack(">HHHHi", 0, 0, WIDTH, HEIGHT, 0)
+        self._sock.sendall(b"\0\0\0\x01" + rect + b"\x40" * (WIDTH * HEIGHT * 4))
+
     def _serve(self, sock: socket.socket) -> None:
+        self._sock = sock
+
         def read(count: int) -> bytes:
             data = b""
             while len(data) < count:
@@ -72,8 +83,7 @@ class RfbServer:
                 elif kind == 3:
                     read(9)
                     if self.paints:
-                        rect = struct.pack(">HHHHi", 0, 0, WIDTH, HEIGHT, 0)
-                        sock.sendall(b"\0\0\0\x01" + rect + b"\x40" * (WIDTH * HEIGHT * 4))
+                        self.paint()
                 else:
                     read({4: 7, 5: 5}[kind])
         except (EOFError, OSError):
@@ -160,6 +170,120 @@ async def test_a_screenshot_that_never_comes_fails_and_leaves_no_file(
         await transport.screenshot()
     assert list(tmp_path.iterdir()) == []
     await transport.disconnect()
+
+
+@pytest.fixture(params=["vnc", "vncssh"])
+async def painted(request, serve, monkeypatch):
+    """A connected transport of each kind, and the screen its server paints."""
+    server = serve()
+    if request.param == "vnc":
+        transport = VNCTransport(port=server.port)
+    else:
+        ssh = type("Client", (), {"close": lambda self: None})
+        monkeypatch.setattr(vncssh, "connect_ssh", lambda *args: ssh())
+        transport = vncssh.VNCSSHTransport(ssh_host="127.0.0.1", vnc_port=server.port)
+    await transport.connect()
+    yield transport, Image.new("RGB", (WIDTH, HEIGHT), (0x40, 0x40, 0x40))
+    await transport.disconnect()
+
+
+@pytest.mark.parametrize(
+    "format, quality, saved_as",
+    [
+        ("png", 95, {"format": "PNG"}),
+        ("PNG", 1, {"format": "PNG"}),
+        ("jpeg", 95, {"format": "JPEG", "quality": 95}),
+        ("JpG", 37, {"format": "JPEG", "quality": 37}),
+    ],
+)
+async def test_a_screenshot_is_the_screen_in_the_requested_format(
+    painted, format, quality, saved_as
+):
+    transport, screen = painted
+    expected = BytesIO()
+    screen.save(expected, **saved_as)
+    assert await transport.screenshot(format=format, quality=quality) == expected.getvalue()
+
+
+def test_a_screen_with_an_alpha_channel_is_saved_as_jpeg():
+    screen = Image.new("RGBA", (WIDTH, HEIGHT), (200, 100, 50, 128))
+    client = type("Client", (), {"copyScreen": lambda self: screen})()
+    jpeg = _vnc.capture(client, "jpeg", 80)
+    assert jpeg == convert_screenshot(_vnc.capture(client, "png", 80), "jpeg", 80)
+    assert Image.open(BytesIO(jpeg)).mode == "RGB"
+
+
+@pytest.mark.parametrize("format, encoded", [("png", ["PNG"]), ("jpeg", ["JPEG"])])
+async def test_a_screenshot_is_encoded_once_and_off_the_shared_threads(
+    painted, format, encoded, monkeypatch
+):
+    transport, _ = painted
+    save, saves = Image.Image.save, []
+
+    def recorded(self, fp, format=None, **params):
+        saves.append((format, threading.current_thread()))
+        return save(self, fp, format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", recorded)
+    await transport.screenshot(format=format)
+
+    assert [format for format, _ in saves] == encoded
+    # The reactor thread serves every VNC sandbox, this one runs the event loop.
+    assert saves[0][1].name != "Twisted Reactor"
+    assert saves[0][1] is not threading.current_thread()
+
+
+async def test_a_later_update_does_not_change_a_captured_screen(serve):
+    transport = VNCTransport(port=serve().port)
+    await transport.connect()
+    captured = await asyncio.to_thread(transport._client.copyScreen)
+    transport._client.screen.paste((255, 0, 0), (0, 0, WIDTH, HEIGHT))
+    assert captured.getpixel((0, 0)) == (0x40, 0x40, 0x40)
+    await transport.disconnect()
+
+
+async def test_parallel_calls_each_get_their_own_answer(serve):
+    server = serve()
+    transport = VNCTransport(port=server.port)
+    await transport.connect()
+    # Answered at different speeds: a screenshot by the server, a pause by a timer.
+    pauses = [asyncio.to_thread(transport._client.pause, 0.05) for _ in range(5)]
+    shots = await asyncio.gather(*pauses, *(transport.screenshot() for _ in range(10)))
+    assert all(shot.startswith(b"\x89PNG") for shot in shots[5:])
+    await transport.disconnect()
+
+
+async def test_a_late_answer_is_not_the_answer_to_the_next_call(serve):
+    server = serve(paints=False)
+    transport = VNCTransport(port=server.port)
+    await transport.connect()
+    transport._client.timeout = 0.3
+    with pytest.raises(TimeoutError):
+        await transport.screenshot()
+    transport._client.timeout = 10
+    server.paints = True
+    following = asyncio.ensure_future(transport.screenshot())
+    await asyncio.sleep(0.2)
+    server.paint()  # the answer to the first one
+    assert (await following).startswith(b"\x89PNG")
+    await transport.disconnect()
+
+
+async def test_disconnect_closes_a_connection_with_an_unanswered_call(serve, short_timeout):
+    server = serve(paints=False)
+    transport = VNCTransport(port=server.port)
+    await transport.connect()
+    with pytest.raises(TimeoutError):
+        await transport.screenshot()
+    await transport.disconnect()
+    assert server.closed.wait(5)
+
+
+async def test_a_handshake_that_times_out_closes_the_connection(serve, short_timeout):
+    server = serve(answers=False)
+    with pytest.raises(TimeoutError, match="did not answer"):
+        await VNCTransport(port=server.port).connect()
+    assert server.closed.wait(5)
 
 
 async def test_ssh_is_closed_when_vnc_cannot_connect(monkeypatch):

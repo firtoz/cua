@@ -35,7 +35,8 @@ pub fn sh_argv(line: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), line.into()]
 }
 
-/// `cmd.exe /d /s /c "line"`: `/s` keeps the quotes of the line as typed.
+/// `cmd.exe /d /s /c LINE`. The guest's cua-spacesd hands LINE over as typed
+/// when it reports [`CMD_LINE_FEATURE`].
 pub fn windows_argv(line: &str) -> Vec<String> {
     vec![
         "cmd.exe".into(),
@@ -46,12 +47,37 @@ pub fn windows_argv(line: &str) -> Vec<String> {
     ]
 }
 
+/// The capability of a cua-spacesd that passes the line of a `cmd.exe /c` on
+/// as typed. One without it writes each `"` in the line as `\"`.
+const CMD_LINE_FEATURE: &str = "process.cmd_line";
+
+/// The argv that runs `line` in the `cmd.exe` of `env`'s guest. An error when
+/// the guest's cua-spacesd would change the quotes in it: the command would do
+/// something else, and could still exit 0.
+pub async fn cmd_argv(env: &SpacesdClient, line: &str) -> Result<Vec<String>, CuaError> {
+    if line.contains('"') {
+        let caps = env.capabilities().await?;
+        let kept = |f: &cua_sdk::SpacesdFeature| f.name == CMD_LINE_FEATURE && f.supported;
+        if !caps.features.iter().any(kept) {
+            return Err(CuaError::Unsupported(format!(
+                "this Windows guest's cua-spacesd ({}) is too old to pass double quotes to \
+                 cmd.exe, and this command needs them: {line}\n\
+                 update cua-spacesd in the guest or create the sandbox again from a current \
+                 image; until then, copy a script in with `cua sb cp` and run it by a path \
+                 without spaces",
+                caps.version
+            )));
+        }
+    }
+    Ok(windows_argv(line))
+}
+
 /// The argv that runs `line` in the shell of `env`'s guest.
-pub async fn line_argv(env: &SpacesdClient, line: &str) -> Vec<String> {
+pub async fn line_argv(env: &SpacesdClient, line: &str) -> Result<Vec<String>, CuaError> {
     if is_windows(env).await {
-        windows_argv(line)
+        cmd_argv(env, line).await
     } else {
-        sh_argv(line)
+        Ok(sh_argv(line))
     }
 }
 
@@ -92,7 +118,7 @@ pub async fn exec_with(
         }
     }
     if let Some((code, why)) = failure(&o.exit) {
-        eprintln!("cua: {why}");
+        crate::errln!("cua: {why}");
         return Ok(code);
     }
     Ok(exit_code(&o))
@@ -200,19 +226,24 @@ pub(crate) fn output_failed(e: std::io::Error) -> Result<i32, CuaError> {
     )))
 }
 
-/// Shell exit status for a process ended by a signal: 128 + its number.
-fn signal_exit_code(name: &str) -> i32 {
-    let n = match name {
-        "hup" => 1,
-        "int" => 2,
-        "quit" => 3,
-        "kill" => 9,
-        "usr1" => 10,
-        "usr2" => 12,
-        "term" => 15,
-        _ => 0,
+/// Shell exit status of a finished process: its own code, or 128 + n when
+/// signal n ended it. The first names have one number on every OS. For the
+/// rest, and for a crash `signal` has no name for (SIGSEGV, SIGABRT), it is
+/// the guest's own number, or Linux's when the guest sends none. 1 when the
+/// guest says neither.
+fn exit_status(exit: &cua_sdk::ExitInfo) -> i32 {
+    let number = exit.signal_number.filter(|n| (1..128).contains(n));
+    let signal = match exit.signal.as_deref() {
+        Some("hup") => Some(1),
+        Some("int") => Some(2),
+        Some("quit") => Some(3),
+        Some("kill") => Some(9),
+        Some("term") => Some(15),
+        Some("usr1") => number.or(Some(10)),
+        Some("usr2") => number.or(Some(12)),
+        _ => number,
     };
-    128 + n
+    exit.code.or(signal.map(|n| 128 + n)).unwrap_or(1)
 }
 
 /// Aborts its task when dropped, so a cancelled [`stream`] leaves no
@@ -334,11 +365,7 @@ where
                     let _ = writeln!(err, "cua: {why}");
                     return Ok(code);
                 }
-                return Ok(match (exit.code, &exit.signal) {
-                    (Some(c), _) => c,
-                    (None, Some(sig)) => signal_exit_code(sig),
-                    (None, None) => 1,
-                });
+                return Ok(exit_status(&exit));
             }
             let written = match ev.kind {
                 cua_sdk::ProcessEventKind::Stderr => write_through(err, &ev.data),
@@ -363,9 +390,9 @@ pub fn failure(exit: &cua_sdk::ExitInfo) -> Option<(i32, String)> {
     exit.timed_out.then(|| (124, "timed out".into()))
 }
 
-/// Exit code of a finished process.
+/// Exit code of a finished process (128 + n when signal n ended it).
 pub fn exit_code(o: &cua_sdk::ProcessOutput) -> i32 {
-    o.exit.code.unwrap_or(if o.exit.success { 0 } else { 1 })
+    exit_status(&o.exit)
 }
 
 fn terminal_size() -> (u32, u32) {
@@ -493,7 +520,7 @@ pub async fn interactive(
     let result = async {
         while let Some(ev) = p.next_event().await? {
             if let Some(exit) = ev.exit {
-                code = exit.code.unwrap_or(1);
+                code = exit_status(&exit);
                 failed = failure(&exit);
                 break;
             }
@@ -510,7 +537,7 @@ pub async fn interactive(
     drop(raw);
     result?;
     if let Some((code, why)) = failed {
-        eprintln!("cua: {why}");
+        crate::errln!("cua: {why}");
         return Ok(code);
     }
     Ok(code)
@@ -779,6 +806,32 @@ mod tests {
         }
     }
 
+    /// An older cua-spacesd turns `"` into `\"`: PowerShell then prints its
+    /// script instead of running it, and exits 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quotes_for_cmd_are_sent_only_to_a_guest_that_keeps_them() {
+        let fx = fixtures::start_env(Some("t"), None).await;
+        *fx.mock.state.os.lock().unwrap() = Some(Some(pb::OperatingSystem {
+            family: pb::OsFamily::Windows as i32,
+            ..Default::default()
+        }));
+        fx.mock.state.set_version("0.28.11");
+        let line = r#"powershell -Command "exit 7""#;
+        let old = crate::computer::Computer::new(client(&fx.url).await);
+        let e = old.shell(line, Some(5_000)).await.unwrap_err().to_string();
+        assert!(e.contains("cua-spacesd (0.28.11) is too old"), "{e}");
+        assert!(fx.mock.state.started_processes().is_empty());
+        // Without quotes there is nothing to change.
+        old.shell("echo hi", Some(5_000)).await.unwrap();
+
+        fx.mock.state.advertise(&[CMD_LINE_FEATURE]);
+        let new = crate::computer::Computer::new(client(&fx.url).await);
+        new.shell(line, Some(5_000)).await.unwrap();
+        let started = fx.mock.state.started_processes();
+        let cfg = started.last().unwrap().config.clone().unwrap();
+        assert_eq!(cfg.args, ["/d", "/s", "/c", line]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_command_that_did_not_start_or_ran_out_of_time_says_why() {
         let fx = fixtures::start_env(Some("t"), None).await;
@@ -792,6 +845,43 @@ mod tests {
         assert_eq!(failure(&o.exit), Some((124, "timed out".into())));
         let o = computer.shell("fail 7", Some(5_000)).await.unwrap();
         assert_eq!((failure(&o.exit), exit_code(&o)), (None, 7));
+    }
+
+    #[test]
+    fn a_command_a_signal_ended_exits_with_128_plus_its_number() {
+        let ended = |signal: Option<&str>, signal_number| {
+            let exit = cua_sdk::ExitInfo {
+                code: None,
+                signal: signal.map(Into::into),
+                signal_number,
+                signal_name: None,
+                timed_out: false,
+                error: None,
+                success: false,
+            };
+            exit_code(&cua_sdk::ProcessOutput {
+                exit,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                pty: Vec::new(),
+            })
+        };
+        // Crashes `signal` has no name for: SIGSEGV, SIGABRT, SIGPIPE.
+        for n in [11, 6, 13] {
+            assert_eq!(ended(None, Some(n)), 128 + n);
+        }
+        assert_eq!(ended(Some("term"), Some(15)), 143);
+        // SIGUSR1 is 30 on a macOS guest and 10 on Linux.
+        assert_eq!(ended(Some("usr1"), Some(30)), 158);
+        // A guest that sends only the name.
+        assert_eq!(ended(Some("term"), None), 143);
+        assert_eq!(ended(Some("kill"), None), 137);
+        assert_eq!(ended(Some("usr1"), None), 138);
+        // Neither, or not a signal: a plain failure.
+        assert_eq!(ended(None, None), 1);
+        assert_eq!(ended(Some("winch"), None), 1);
+        assert_eq!(ended(None, Some(0)), 1);
+        assert_eq!(ended(None, Some(i32::MAX)), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

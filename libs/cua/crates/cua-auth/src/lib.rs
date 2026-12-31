@@ -179,11 +179,6 @@ fn net_err(e: reqwest::Error) -> Error {
     }
 }
 
-/// Whether `e` is [`UNREACHABLE`] (worth another poll).
-fn is_unreachable(e: &Error) -> bool {
-    matches!(e, Error::Http(m) if m.starts_with(UNREACHABLE))
-}
-
 /// A non-200 answer from the token or device endpoint: the provider's own
 /// trouble (5xx) is [`Error::Http`], a refusal [`Error::Unauthenticated`].
 fn token_refusal(status: u16, v: &serde_json::Value, fallback: &str) -> Error {
@@ -273,9 +268,7 @@ impl Credentials {
     pub fn expires(&self) -> Result<chrono::DateTime<chrono::Utc>> {
         chrono::DateTime::parse_from_rfc3339(&self.expires_at)
             .map(|d| d.with_timezone(&chrono::Utc))
-            .map_err(|_| {
-                Error::Unauthenticated("stored Cua credentials are invalid; log in again".into())
-            })
+            .map_err(|_| damaged_session())
     }
 
     /// Whether the access token is expired or within the refresh skew.
@@ -290,6 +283,7 @@ impl Credentials {
         // Not a refusal: the session a refresh was for may still be good.
         let access = v["access_token"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Http("the identity provider returned no access token".into()))?;
         let expires_in = v["expires_in"]
             .as_i64()
@@ -586,7 +580,13 @@ impl Store {
 
     /// Writes the session marker for `c` (best effort: a marker that
     /// cannot be written only means the default listing skips the cloud).
+    ///
+    /// A credentials file is found by itself, so its store leaves the marker
+    /// of a vault session, which nothing else shows, alone.
     fn mark(&self, c: &Credentials) {
+        if !self.is_os_protected() && self.others_marker() {
+            return;
+        }
         let id = c.identity();
         let marker = SessionMarker {
             store: self.kind().into(),
@@ -598,8 +598,23 @@ impl Store {
         }
     }
 
+    /// Removes the session marker, unless another store's session wrote it.
     fn unmark(&self) {
-        let _ = std::fs::remove_file(self.marker_path());
+        if !self.others_marker() {
+            let _ = std::fs::remove_file(self.marker_path());
+        }
+    }
+
+    fn read_marker(&self) -> Option<SessionMarker> {
+        let raw = std::fs::read(self.marker_path()).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    /// Whether the marker there is of a session this store cannot read: the
+    /// file store and the vault of one home share the marker's path.
+    fn others_marker(&self) -> bool {
+        self.read_marker()
+            .is_some_and(|m| !self.matches_marker(&m.store))
     }
 
     /// The lock file `kind` (`refresh` or `store`) shared by the processes
@@ -883,7 +898,14 @@ impl Store {
     /// that happens only under the lock, taken here unless `held`.
     fn load_stored(&self, held: Option<&StoreLock>) -> Result<Option<Credentials>> {
         let raw = match self {
-            Store::File(p) => read_optional(p)?,
+            Store::File(p) => match read_optional_bytes(p)?.map(String::from_utf8) {
+                Some(Ok(s)) => Some(s),
+                Some(Err(e)) => {
+                    keep_damaged(p, e.as_bytes());
+                    return Err(damaged_session());
+                }
+                None => None,
+            },
             #[cfg(target_os = "macos")]
             Store::Keyring => match vault_get(keyring_entry()?) {
                 Ok(s) => {
@@ -960,14 +982,13 @@ impl Store {
                 if let Store::File(p) = self {
                     keep_damaged(p, raw.as_bytes());
                 }
-                return Err(Error::Unauthenticated(
-                    "stored Cua credentials are invalid; log in again".into(),
-                ));
+                return Err(damaged_session());
             }
         };
         c.expires()?;
-        // Sessions stored before the marker existed get one on first read.
-        if !self.marker_path().is_file() {
+        // Sessions stored before the marker existed get one on first read, and
+        // so does a vault session whose marker another store replaced.
+        if self.read_marker().is_none() || (self.is_os_protected() && self.others_marker()) {
             self.mark(&c);
         }
         Ok(Some(c))
@@ -1039,6 +1060,9 @@ impl Store {
             let file = FileImport::read(home).map(|(_, id)| id);
             KnownSessions::add(home, known.and_then(session_id).into_iter().chain(file))?;
         }
+        // Also before: a former session file still waiting to be moved here
+        // would sign the user in again at the next start.
+        remove_optional(&self.marker_path().with_file_name(LEGACY_SPACES_SESSION))?;
         let existed = self.remove_stored()?;
         self.unmark();
         Ok(existed)
@@ -1143,28 +1167,51 @@ impl Store {
         ) && cfg!(target_os = "macos")
     }
 
-    fn read_secret_text(&self, name: &str) -> Result<Option<String>> {
+    /// The store's own copy of the named secret. As in
+    /// [`Store::load_stored`], a read that also writes the vault, or that
+    /// could see half of a write, happens only under the lock, taken here
+    /// unless `held`.
+    fn read_secret_text(&self, name: &str, held: Option<&StoreLock>) -> Result<Option<String>> {
         let path = self.secret_path(name)?;
         match self {
             #[cfg(target_os = "macos")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
-                match macos_keychain::read_recovering(
-                    macos_keychain::Keychain::Default,
-                    keyring_service(),
-                    &account,
-                    || vault_get(VaultEntry::new(keyring_service(), &account)?),
-                ) {
+                let read = || vault_get(VaultEntry::new(keyring_service(), &account)?);
+                let found = if held.is_some() {
+                    macos_keychain::read_recovering(
+                        macos_keychain::Keychain::Default,
+                        keyring_service(),
+                        &account,
+                        read,
+                    )
+                } else {
+                    read()
+                };
+                match found {
                     Ok(s) => {
-                        adopt_read(&account, &s);
+                        if held.is_some() {
+                            adopt_read(&account, &s);
+                        } else if adoption_due(&account) {
+                            return self.read_secret_text(name, Some(&self.lock()?));
+                        }
                         Ok(Some(s))
                     }
-                    Err(keyring::Error::NoEntry) => move_legacy_item(&account),
+                    Err(keyring::Error::NoEntry) => {
+                        if held.is_none() {
+                            return self.read_secret_text(name, Some(&self.lock()?));
+                        }
+                        move_legacy_item(&account)
+                    }
                     Err(e) => Err(vault_err(e)),
                 }
             }
             #[cfg(target_os = "windows")]
             Store::Keyring => {
+                // Several entries there, like the session.
+                if held.is_none() {
+                    return self.read_secret_text(name, Some(&self.lock()?));
+                }
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
                 match windows_vault().read(keyring_service(), &account)? {
                     Some(s) => Ok(Some(s)),
@@ -1177,7 +1224,11 @@ impl Store {
                     .read(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}"))
                     .map_err(Error::Store)
             }
-            _ => read_optional(&path),
+            _ => {
+                // Only a vault read writes.
+                let _ = held;
+                read_optional(&path)
+            }
         }
     }
 
@@ -1223,7 +1274,7 @@ impl Store {
 
     /// [`Store::load_secret`] with the cua home given.
     fn load_secret_in(&self, name: &str, home: &Path) -> Result<Option<Vec<u8>>> {
-        let mut text = self.read_secret_text(name)?;
+        let mut text = self.read_secret_text(name, None)?;
         if text.is_none() {
             text = match self.file_secret_to_migrate(name, home) {
                 Some(legacy) => self.migrate_secret(name, &legacy)?,
@@ -1241,10 +1292,10 @@ impl Store {
     /// a new one over it.
     fn migrate_secret(&self, name: &str, legacy: &Path) -> Result<Option<String>> {
         if read_optional(legacy)?.is_none() {
-            return self.read_secret_text(name);
+            return self.read_secret_text(name, None);
         }
         let held = self.lock()?;
-        match self.read_secret_text(name)? {
+        match self.read_secret_text(name, Some(&held))? {
             Some(text) => Ok(Some(text)),
             None => self.move_into_vault(&held, name, legacy),
         }
@@ -1253,7 +1304,7 @@ impl Store {
     /// Moves the secret at `legacy` into this vault store, returning it.
     fn move_into_vault(
         &self,
-        _held: &StoreLock,
+        held: &StoreLock,
         name: &str,
         legacy: &Path,
     ) -> Result<Option<String>> {
@@ -1262,7 +1313,7 @@ impl Store {
         };
         // Only a readable secret moves; a broken file stays for inspection.
         decode_secret(name, &text)?;
-        self.write_secret_text(name, text.trim())?;
+        self.write_secret_text(held, name, text.trim())?;
         std::fs::remove_file(legacy).map_err(store_err)?;
         Ok(Some(text))
     }
@@ -1279,7 +1330,7 @@ impl Store {
     fn load_alternate_secret_in(&self, name: &str, home: &Path) -> Result<Option<Vec<u8>>> {
         let text = if let Some(legacy) = self.file_secret_to_migrate(name, home) {
             read_optional(&legacy)?
-        } else if self.read_secret_text(name)?.is_some() {
+        } else if self.read_secret_text(name, None)?.is_some() {
             self.read_vault_fallback(name)
         } else {
             None
@@ -1325,7 +1376,7 @@ impl Store {
         Ok(())
     }
 
-    fn write_secret_text(&self, name: &str, text: &str) -> Result<()> {
+    fn write_secret_text(&self, _held: &StoreLock, name: &str, text: &str) -> Result<()> {
         let path = self.secret_path(name)?;
         match self {
             #[cfg(target_os = "macos")]
@@ -1354,16 +1405,28 @@ impl Store {
     pub fn save_secret(&self, name: &str, data: &[u8]) -> Result<()> {
         use base64::Engine as _;
         self.write_secret_text(
+            &self.lock()?,
             name,
             &base64::engine::general_purpose::STANDARD.encode(data),
         )
     }
 
-    /// Removes the named secret; returns whether it existed. (An unsigned
-    /// build's file store removes only its file, never the vault's copy.)
+    /// Removes the named secret; returns whether it existed. A vault store
+    /// also removes the file a file-backed build left, which the next
+    /// [`Store::load_secret`] would move back in. (An unsigned build's file
+    /// store removes only its file, never the vault's copy.)
     pub fn clear_secret(&self, name: &str) -> Result<bool> {
+        self.clear_secret_in(name, &cua_home())
+    }
+
+    fn clear_secret_in(&self, name: &str, home: &Path) -> Result<bool> {
         let path = self.secret_path(name)?;
-        match self {
+        let _held = self.lock()?;
+        let left = match self.file_secret_to_migrate(name, home) {
+            Some(file) => remove_optional(&file)?,
+            None => false,
+        };
+        let existed = match self {
             #[cfg(target_os = "macos")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
@@ -1374,26 +1437,23 @@ impl Store {
                     Err(keyring::Error::NoEntry) => false,
                     Err(e) => return Err(store_err(e)),
                 };
-                Ok(drop_legacy_item(&account)? || existed || staged)
+                drop_legacy_item(&account)? || existed || staged
             }
             #[cfg(target_os = "windows")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
                 let existed = windows_vault().delete(keyring_service(), &account)?;
-                Ok(drop_legacy_item(&account)? || existed)
+                drop_legacy_item(&account)? || existed
             }
             #[cfg(target_os = "windows")]
             Store::Dpapi(d) => {
                 windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
                     .delete(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}"))
-                    .map_err(Error::Store)
+                    .map_err(Error::Store)?
             }
-            _ => match std::fs::remove_file(&path) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(store_err(e)),
-            },
-        }
+            _ => remove_optional(&path)?,
+        };
+        Ok(existed || left)
     }
 
     /// Moves the Spaces app's former `<cua_home>/spaces-session.json` into
@@ -1467,9 +1527,9 @@ impl KnownSessions {
     /// (only an expiry), or a damaged one. The session in the file may be one
     /// it was written for, so the reader counts that session as known.
     fn read(home: &Path) -> Result<Option<Self>> {
-        Ok(match read_optional(&home.join(FILE_IMPORT_MARKER))? {
+        Ok(match read_optional_bytes(&home.join(FILE_IMPORT_MARKER))? {
             None => Some(Self::default()),
-            Some(raw) => serde_json::from_str(&raw).ok(),
+            Some(raw) => serde_json::from_slice(&raw).ok(),
         })
     }
 
@@ -2150,16 +2210,27 @@ fn vault_fallback_when(applies: bool, read: impl FnOnce() -> Option<String>) -> 
     if applies { read() } else { None }
 }
 
+/// The error for a stored session that cannot be parsed.
+fn damaged_session() -> Error {
+    Error::Unauthenticated("stored Cua credentials are invalid; log in again".into())
+}
+
 fn read_optional(path: &Path) -> Result<Option<String>> {
+    read_optional_bytes(path)?
+        .map(|b| String::from_utf8(b).map_err(|e| store_err(e.utf8_error())))
+        .transpose()
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(store_err(e)),
     };
     make_private(&f);
-    let mut s = String::new();
-    std::io::Read::read_to_string(&mut f, &mut s).map_err(store_err)?;
-    Ok(Some(s))
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut data).map_err(store_err)?;
+    Ok(Some(data))
 }
 
 /// Takes other users' access to a file of the store away, when an older
@@ -2312,18 +2383,18 @@ impl Oidc {
 
     /// The shared client, asked for per request: most sessions only read the
     /// stored credentials, and a client reads the OS roots (F53).
-    async fn http(&self) -> Result<reqwest::Client> {
-        http::shared_async(http::Shape {
+    async fn http(&self, url: &str) -> Result<reqwest::Client> {
+        let shape = http::Shape {
             connect_timeout: Duration::from_secs(15),
             timeout: Duration::from_secs(60),
             user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
-        })
-        .await
+        };
+        http::shared_for(shape, url).await
     }
 
     async fn form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, serde_json::Value)> {
         let r = self
-            .http()
+            .http(url)
             .await?
             .post(url)
             .header("accept", "application/json")
@@ -2354,7 +2425,13 @@ impl Oidc {
             ));
         }
         let url = format!("{}/.well-known/openid-configuration", self.issuer);
-        let r = self.http().await?.get(&url).send().await.map_err(net_err)?;
+        let r = self
+            .http(&url)
+            .await?
+            .get(&url)
+            .send()
+            .await
+            .map_err(net_err)?;
         if !r.status().is_success() {
             return Err(Error::Http(format!(
                 "OIDC discovery failed (HTTP {})",
@@ -2368,9 +2445,7 @@ impl Oidc {
     /// Exchanges the refresh token.
     pub async fn refresh(&self, c: &Credentials) -> Result<Credentials> {
         let Some(rt) = &c.refresh_token else {
-            return Err(Error::Unauthenticated(
-                "your session cannot be refreshed; run 'cua auth login' again".into(),
-            ));
+            return Err(cannot_refresh());
         };
         let d = self.discover().await?;
         let (status, v) = self
@@ -2384,10 +2459,11 @@ impl Oidc {
             )
             .await?;
         if status != 200 {
-            // Only a refusal of the grant itself (`invalid_grant`, or a 401)
-            // means the session is dead. Throttling, timeouts and other 4xx
-            // or 5xx answers are transient and must never sign the user out.
-            let dead = status == 401 || (status == 400 && v["error"] == "invalid_grant");
+            // Only a refusal of the grant itself (`invalid_grant`) means the
+            // session is dead. A 401 is about the client (RFC 6749, 5.2) or
+            // from a proxy. That, throttling, timeouts and other 4xx or 5xx
+            // answers say nothing about it and must never sign the user out.
+            let dead = matches!(status, 400 | 401) && v["error"] == "invalid_grant";
             return Err(if dead {
                 Error::Unauthenticated(describe(
                     &v,
@@ -2406,6 +2482,10 @@ impl Oidc {
         }
         if n.id_token.is_none() {
             n.id_token = c.id_token.clone();
+        }
+        if n.scope.is_none() {
+            // RFC 6749, 5.1: left out when it did not change.
+            n.scope = c.scope.clone();
         }
         Ok(n)
     }
@@ -2431,22 +2511,30 @@ fn incomplete() -> Error {
 /// Whether tokens, or the person's browser, may be sent to `url`: HTTPS, or
 /// HTTP that never leaves this computer.
 fn is_secure_url(url: &str) -> bool {
-    let Ok(u) = url::Url::parse(url) else {
-        return false;
-    };
-    let local = match u.host() {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.has_host() && (u.scheme() == "https" || (u.scheme() == "http" && is_local(&u)))
+    })
+}
+
+/// Whether `url` is on this computer.
+fn is_local(url: &url::Url) -> bool {
+    match url.host() {
         Some(url::Host::Domain(d)) => d == "localhost",
         Some(url::Host::Ipv4(a)) => a.is_loopback(),
         Some(url::Host::Ipv6(a)) => a.is_loopback(),
-        None => return false,
-    };
-    u.scheme() == "https" || (u.scheme() == "http" && local)
+        None => false,
+    }
 }
 
 /// The body of an identity provider's answer, up to [`MAX_ANSWER_BYTES`].
 async fn answer(mut r: reqwest::Response) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = r.chunk().await.map_err(http_err)? {
+    // A connection lost half way through an answer is as good as none.
+    while let Some(chunk) = r
+        .chunk()
+        .await
+        .map_err(|e| Error::Http(format!("{UNREACHABLE}: {e}")))?
+    {
         if body.len() + chunk.len() > MAX_ANSWER_BYTES {
             return Err(Error::Http(
                 "the sign-in service's answer is too large".into(),
@@ -2657,11 +2745,13 @@ async fn begin_pkce(oidc: &Oidc, d: &Discovery) -> Result<PendingLogin, String> 
     // Preflight: an unregistered redirect URI gets an error page (Keycloak:
     // 400 "Invalid parameter: redirect_uri"); a valid request gets the login
     // page or a redirect.
-    let r = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .build()
+    let shape = http::Shape {
+        connect_timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(15),
+        user_agent: None,
+    };
+    let r = http::shared_for(shape, &url)
+        .await
         .map_err(|e| e.to_string())?
         .get(&url)
         .send()
@@ -2867,9 +2957,10 @@ impl PendingLogin {
                     .unwrap_or(Duration::from_secs(1));
                 let deadline = tokio::time::Instant::now() + unit * expires_in as u32;
                 // Hard bound on iterations, independent of the clock.
-                // A network drop or the provider's own trouble (5xx) while
-                // the person confirms is retried until the code expires; it
-                // is the error then, never a silent "expired".
+                // A network drop, the provider's own trouble (5xx) or a
+                // throttled or timed out request (429, 408) while the person
+                // confirms is retried until the code expires; it is the error
+                // then, never a silent "expired".
                 let mut last: Option<Error> = None;
                 for _ in 0..(expires_in / interval + 20) {
                     if cancel.is_cancelled() {
@@ -2886,7 +2977,7 @@ impl PendingLogin {
                         )
                         .await;
                     match polled {
-                        Ok((200, v)) => {
+                        Ok((200, v)) if v["access_token"].is_string() => {
                             let c = Credentials::from_token_response(&v)?;
                             if cancel.is_cancelled() {
                                 let _ = oidc.revoke(&c).await;
@@ -2916,6 +3007,19 @@ impl PendingLogin {
                             _ if status >= 500 => {
                                 last = Some(token_refusal(status, &v, "token request failed"));
                             }
+                            // Says nothing about the code: often a proxy's
+                            // page in front of the provider.
+                            _ if matches!(status, 408 | 429)
+                                || (status == 200 && v["error"].is_null()) =>
+                            {
+                                if status == 429 {
+                                    interval += 5;
+                                }
+                                last = Some(Error::Http(describe(
+                                    &v,
+                                    &format!("the sign-in service answered HTTP {status}"),
+                                )));
+                            }
                             _ => {
                                 return Err(token_refusal(
                                     status,
@@ -2924,7 +3028,9 @@ impl PendingLogin {
                                 ));
                             }
                         },
-                        Err(e) if is_unreachable(&e) => last = Some(e),
+                        // No answer from the provider, or a redirect to
+                        // somebody else's page.
+                        Err(e @ Error::Http(_)) => last = Some(e),
                         Err(e) => return Err(e),
                     }
                     let now = tokio::time::Instant::now();
@@ -3075,7 +3181,7 @@ impl FileLock {
     fn acquire(path: &Path, wait: Duration) -> Result<Option<Self>> {
         cua_home::guard_write(path).map_err(store_err)?;
         if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(store_err)?;
+            cua_home::create_private_dirs(d).map_err(store_err)?;
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).truncate(false).write(true);
@@ -3256,14 +3362,13 @@ impl Shared {
             .store
             .sign_out_held(&held, self.store.import_home().as_deref())?;
         let mut g = self.cached();
-        // Refreshed but never saved: that token is the live one.
-        let unsaved = if g.superseded.is_some() && g.superseded == stored {
-            g.creds.take()
-        } else {
-            None
-        };
+        // The live token is the one in memory when it was refreshed but never
+        // saved, or when the session removed here could not be read.
+        let unsaved = g.superseded.is_some() && g.superseded == stored;
+        let unread = existed && stored.is_none();
+        let live = (unsaved || unread).then(|| g.creds.take()).flatten();
         g.set(None);
-        Ok((existed, unsaved.or(stored)))
+        Ok((existed, live.or(stored)))
     }
 
     /// Replaces `from` with `new`, what refreshing it gave, only if the store
@@ -3305,6 +3410,11 @@ impl Shared {
         }
         Ok(Settled::Applied)
     }
+}
+
+/// The error for refreshing a session that has no refresh token.
+fn cannot_refresh() -> Error {
+    Error::Unauthenticated("your session cannot be refreshed; run 'cua auth login' again".into())
 }
 
 /// The shared, refreshing user session.
@@ -3481,6 +3591,10 @@ impl Session {
         if current.creds.access_token != seen.creds.access_token && !current.creds.needs_refresh() {
             return Ok(current.creds.access_token);
         }
+        // The provider refused nothing: this session is good until it expires.
+        if current.creds.refresh_token.is_none() && !current.creds.needs_refresh() {
+            return Err(cannot_refresh());
+        }
         match self.oidc.refresh(&current.creds).await {
             Ok(n) => {
                 // Persist before anything else: the old refresh token is
@@ -3516,12 +3630,17 @@ impl Session {
 
     /// Refreshes now when the access token expires within `window`, so a
     /// session that is not otherwise used stays alive. Errors are transient
-    /// or already signed-out; callers ignore them.
+    /// or already signed-out; callers ignore them. A session without a refresh
+    /// token has nothing to refresh and is good until it expires.
     pub async fn refresh_if_due(&self, window: Duration) -> Result<()> {
         let due = match self.shared.store.load() {
-            Ok(Some(c)) => c.expires().map_or(true, |e| {
-                e <= chrono::Utc::now() + chrono::Duration::from_std(window).unwrap_or_default()
-            }),
+            Ok(Some(c)) => {
+                c.refresh_token.is_some()
+                    && c.expires().map_or(true, |e| {
+                        e <= chrono::Utc::now()
+                            + chrono::Duration::from_std(window).unwrap_or_default()
+                    })
+            }
             Ok(None) => return Ok(()),
             Err(_) => return Ok(()),
         };
@@ -3948,12 +4067,13 @@ mod tests {
         let path = d.path().join("credentials.json");
         let store = Store::File(path.clone());
         for garbage in [
-            "{",
-            "{\"access_token\": \"a",
-            "",
-            "null",
-            "[]",
-            "\u{0}\u{1}garbage",
+            &b"{"[..],
+            b"{\"access_token\": \"a",
+            b"",
+            b"null",
+            b"[]",
+            b"\x00\x01garbage",
+            b"{\"access_token\": \"\xff\xfe",
         ] {
             std::fs::write(&path, garbage).unwrap();
             let err = store.load().unwrap_err();
@@ -3962,7 +4082,7 @@ mod tests {
                 "{garbage:?}: {err:?}"
             );
             let kept = d.path().join("credentials.json.damaged");
-            assert_eq!(std::fs::read_to_string(&kept).unwrap(), garbage);
+            assert_eq!(std::fs::read(&kept).unwrap(), garbage);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -3975,6 +4095,44 @@ mod tests {
         // Signing in again writes a good file over it; the copy stays.
         std::fs::remove_file(&path).unwrap();
         assert!(store.load().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_credentials_folder_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        Store::File(d.path().join("new/nested/credentials.json"))
+            .save(&session("a", 1))
+            .unwrap();
+        for made in ["new", "new/nested"] {
+            let mode = std::fs::metadata(d.path().join(made))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{made}");
+        }
+    }
+
+    /// A damaged record is replaced; it does not make every sign-out fail.
+    #[test]
+    fn a_record_of_known_sessions_that_is_not_text_counts_as_damaged() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(FILE_IMPORT_MARKER), b"\xff\xfe\x00").unwrap();
+        assert!(KnownSessions::read(d.path()).unwrap().is_none());
+        KnownSessions::add(d.path(), ["one".to_string()]).unwrap();
+        let known = KnownSessions::read(d.path()).unwrap().unwrap();
+        assert_eq!(known.sessions, ["one"]);
+    }
+
+    /// Saved over a good session, it would lose the refresh token for nothing.
+    #[test]
+    fn an_empty_access_token_is_no_token() {
+        let v = serde_json::json!({"access_token": "", "expires_in": 900});
+        assert!(matches!(
+            Credentials::from_token_response(&v),
+            Err(Error::Http(_))
+        ));
     }
 
     #[test]
@@ -4073,6 +4231,56 @@ mod tests {
                 }
             });
             assert!(!home.path().join("device-key").exists());
+        }
+    }
+
+    /// Removing a saved key removes the copy a file-backed build left too:
+    /// the next read would move it back in, and the deleted key be in use
+    /// again.
+    #[test]
+    fn a_cleared_secret_does_not_come_back_from_the_file_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = Store::TestKeychain(home.path().join("vault"));
+        let file = Store::File(home.path().join("credentials.json"));
+        vault.save_secret("agent-keys", b"new").unwrap();
+        file.save_secret("agent-keys", b"old").unwrap();
+        assert!(vault.clear_secret_in("agent-keys", home.path()).unwrap());
+        assert_eq!(
+            vault.load_secret_in("agent-keys", home.path()).unwrap(),
+            None
+        );
+        assert!(!home.path().join("agent-keys").exists());
+        // Only the file's copy is left: there was one, and it goes.
+        file.save_secret("agent-keys", b"old").unwrap();
+        assert!(vault.clear_secret_in("agent-keys", home.path()).unwrap());
+        assert!(!vault.clear_secret_in("agent-keys", home.path()).unwrap());
+    }
+
+    /// Moving a file's secret into the vault, or giving a vault item the Cua
+    /// access list, reads it and writes it again under the store lock. A save
+    /// or a removal in between would be undone.
+    #[test]
+    fn changing_a_named_secret_waits_for_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = Store::TestKeychain(home.path().join("vault"));
+        vault.save_secret("agent-keys", b"old").unwrap();
+        let changes: [fn(&Store); 2] = [
+            |s| s.save_secret("agent-keys", b"new").unwrap(),
+            |s| assert!(s.clear_secret("agent-keys").unwrap()),
+        ];
+        for (change, then) in changes.into_iter().zip([Some(&b"new"[..]), None]) {
+            let held = vault.lock().unwrap();
+            let before = vault.load_secret("agent-keys").unwrap();
+            let waiting = {
+                let store = vault.clone();
+                std::thread::spawn(move || change(&store))
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiting.is_finished(), "it waits for the store");
+            assert_eq!(vault.load_secret("agent-keys").unwrap(), before);
+            drop(held);
+            waiting.join().unwrap();
+            assert_eq!(vault.load_secret("agent-keys").unwrap().as_deref(), then);
         }
     }
 

@@ -154,7 +154,7 @@ pub fn parse_permissions(s: &str) -> BTreeSet<String> {
                 continue;
             }
             unknown => {
-                eprintln!(
+                crate::errln!(
                     "{}",
                     crate::util::hint(&format!("cua mcp: unknown permission {unknown:?}"))
                 );
@@ -1514,7 +1514,7 @@ impl Server {
                             .unwrap_or_default(),
                         min: a["min"].as_u64().unwrap_or(1) as u32,
                         max: a["max"].as_u64().map(|m| m as u32),
-                        idle_ms: a["idle_seconds"].as_u64().map(|s| s * 1000),
+                        idle_ms: a["idle_seconds"].as_u64().map(|s| s.saturating_mul(1000)),
                         ..Default::default()
                     };
                     let p = sbx.create_pool(img, options).await?;
@@ -1638,11 +1638,16 @@ impl Server {
             }
             "sandbox_delete" => {
                 async {
-                    let id = sbx.get(n.clone()).await.map(|i| i.id).ok();
+                    let info = sbx.get(n.clone()).await.ok();
                     sbx.delete(n.clone()).await?;
+                    // As `cua sb rm`: a later sandbox of this name must not
+                    // be sent this one's token.
+                    if let Some(i) = info.as_ref().filter(|i| i.location == "direct") {
+                        sandbox::save_direct_token(i, None)?;
+                    }
                     // A sandbox registered as a Space (sandbox_create with
                     // browser=true, add_space) leaves no stale registration.
-                    if let Some(id) = id {
+                    if let Some(id) = info.map(|i| i.id) {
                         let _ = self
                             .cua
                             .spaces()
@@ -2205,9 +2210,21 @@ async fn share_tool(name: &str, a: &Value) -> ToolResult {
     }
 }
 
+/// `space_runs`' job, when one is named. A job that is no number is refused:
+/// taken for none, a cancel would stop the whole run.
+fn run_job(v: &Value) -> Result<Option<i64>, CuaError> {
+    match v {
+        Value::Null => Ok(None),
+        v => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| CuaError::InvalidArgument(format!("job: a job's number, got {v}"))),
+    }
+}
+
 /// `space_run` and `space_runs`, through the daemon (`cua sb run`).
 async fn runs_tool(name: &str, a: &Value) -> ToolResult {
-    use crate::runs::{request, target_of};
+    use crate::runs::{job_params, request, target_of};
     if name == "space_run" {
         let argv = run_argv(&a["command"])?;
         let (target, on) = target_of(a["on"].as_str())?;
@@ -2243,6 +2260,7 @@ async fn runs_tool(name: &str, a: &Value) -> ToolResult {
         return jtext(json!({"run": run, "jobs": count, "next": "space_runs with this run"}));
     }
     let cancel = a["cancel"].as_bool().unwrap_or(false);
+    let job = run_job(&a["job"])?;
     let Some(run) = a["run"].as_str().filter(|r| !r.is_empty()) else {
         let (target, _) = target_of(Some(a["on"].as_str().unwrap_or("auto")))?;
         return jtext(request(target, "runs", json!({"limit": 20})).await?);
@@ -2252,9 +2270,9 @@ async fn runs_tool(name: &str, a: &Value) -> ToolResult {
     } else {
         "pool"
     };
-    if let Some(id) = a["job"].as_i64() {
+    if let Some(id) = job {
         let method = if cancel { "cancel_job" } else { "job" };
-        return jtext(request(target, method, json!({"id": id})).await?);
+        return jtext(request(target, method, job_params(run, id)).await?);
     }
     if cancel {
         return jtext(request(target, "cancel_run", json!({"run": run})).await?);
@@ -2657,6 +2675,21 @@ mod tests {
         for (tool, _, permission) in WRITE_ARGS {
             assert!(TOOLS.iter().any(|t| t.name == *tool), "{tool}");
             assert!(!ro.contains(*permission), "{permission}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_job_never_reads_as_the_whole_run() {
+        use super::{run_job, runs_tool};
+        use serde_json::json;
+        assert_eq!(run_job(&json!(null)).unwrap(), None);
+        assert_eq!(run_job(&json!(5)).unwrap(), Some(5));
+        for bad in [json!("5"), json!(""), json!(5.5), json!([5]), json!(true)] {
+            assert!(run_job(&bad).is_err(), "{bad}");
+            // Refused before anything is asked of the daemon.
+            let a = json!({"run": "l-1", "job": bad, "cancel": true});
+            let e = runs_tool("space_runs", &a).await.unwrap_err();
+            assert!(e.to_string().contains("job: a job's number"), "{e}");
         }
     }
 }

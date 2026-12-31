@@ -25,7 +25,6 @@ use cua_media_protocol::v2::{
 use cua_media_protocol::{
     InteractiveInputBatch, InteractiveInputEvent, StreamPreferences, SurfaceGeometry,
     VideoFrameDescriptor, WindowLifecycleEvent, WindowSessionId, WireHeader,
-    MAX_INTERACTIVE_INPUT_EVENTS,
 };
 use cua_media_transport::audio::{
     decode_audio_packet, is_audio_packet, sequence_after, track_restarted, AudioPacketHeader,
@@ -88,9 +87,11 @@ pub(crate) fn check_track_limit<T>(tracks: &HashMap<u16, T>, id: u16) -> Result<
     Ok(())
 }
 
+/// What packets are checked against. The server writes the rest of the
+/// `audio_config`, names of any length included, so it is not kept.
 #[derive(Debug)]
 struct TrackState {
-    config: AudioConfig,
+    config_epoch: u8,
     last_sequence: Option<u32>,
     last_pts_us: u64,
 }
@@ -199,7 +200,7 @@ impl MediaClient {
                 self.tracks.insert(
                     config.track_id,
                     TrackState {
-                        config: config.clone(),
+                        config_epoch: config.config_epoch,
                         last_sequence: None,
                         last_pts_us: 0,
                     },
@@ -258,7 +259,7 @@ impl MediaClient {
             let Some(track) = self.tracks.get_mut(&header.track_id) else {
                 return Ok(None);
             };
-            if track.config.config_epoch != header.config_epoch {
+            if track.config_epoch != header.config_epoch {
                 return Ok(None);
             }
             let restarted = track_restarted(header.discontinuity, header.pts_us, track.last_pts_us);
@@ -348,7 +349,8 @@ impl MediaClient {
         }))
     }
 
-    /// One interactive input batch per call (split beyond 256 events). All
+    /// One interactive input batch per call, split where `events` are more, or
+    /// more text, than one batch may hold. All
     /// of `events` is sent or, on an error, none of it: the sequence only
     /// moves past events the caller got a frame for.
     pub fn input(
@@ -357,11 +359,11 @@ impl MediaClient {
     ) -> Result<Vec<String>, MediaClientError> {
         let mut frames = Vec::new();
         let mut next = self.next_input_sequence;
-        for chunk in events.chunks(MAX_INTERACTIVE_INPUT_EVENTS) {
+        for events in InteractiveInputBatch::split_events(events) {
             let batch = InteractiveInputBatch {
                 session_id: self.session_id(),
                 first_sequence: next,
-                events: chunk.to_vec(),
+                events,
             };
             let through = batch.validate().map_err(MediaClientError)?;
             next = through
@@ -397,10 +399,10 @@ impl MediaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_media_protocol::v2::{encode_server_text, MediaTargetRef};
+    use cua_media_protocol::v2::{decode_client_text, encode_server_text, MediaTargetRef};
     use cua_media_protocol::{
         CodecEpoch, FrameSequence, GeometryEpoch, InputKeyState, SessionPolicy, TargetEpoch,
-        VideoCodec, WindowGeometryControl,
+        VideoCodec, WindowGeometryControl, MAX_INTERACTIVE_INPUT_EVENTS,
     };
 
     fn opened() -> SessionOpened {
@@ -560,6 +562,21 @@ mod tests {
     }
 
     #[test]
+    fn a_track_does_not_hold_the_names_the_server_gave_it() {
+        // No heap memory behind a track, so the track limit bounds memory.
+        assert!(!std::mem::needs_drop::<TrackState>());
+        let mut client = attached();
+        let mut config = audio_config(1);
+        config.source.source_id = "s".repeat(1024 * 1024);
+        assert_eq!(
+            client
+                .apply(ServerMessage::AudioConfig(config.clone()))
+                .unwrap(),
+            MediaEvent::AudioConfigured(config)
+        );
+    }
+
+    #[test]
     fn audio_resumes_after_the_track_restarts() {
         let mut client = attached();
         client
@@ -673,6 +690,34 @@ mod tests {
                 assert!(frames[0].contains(&format!("\"first_sequence\":{sequence}")));
             }
         }
+    }
+
+    #[test]
+    fn long_text_is_typed_in_batches_the_server_accepts() {
+        let mut client = attached();
+        // Three bytes a character: the limit falls inside one.
+        let text = "\u{20ac}".repeat(50_000);
+        let frames = client
+            .input(vec![typed("a"), typed(&text), typed("b")])
+            .unwrap();
+        let mut expected = 5000;
+        let mut received = String::new();
+        for frame in &frames {
+            let ClientMessage::InteractiveInput(batch) = decode_client_text(frame).unwrap() else {
+                panic!("an input batch")
+            };
+            assert_eq!(batch.first_sequence, expected);
+            expected = batch.validate().unwrap() + 1;
+            for event in batch.events {
+                let InteractiveInputEvent::TextCommit { text } = event else {
+                    panic!("a text commit")
+                };
+                received.push_str(&text);
+            }
+        }
+        assert_eq!(received, format!("a{text}b"));
+        let next = client.input(vec![typed("c")]).unwrap();
+        assert!(next[0].contains(&format!("\"first_sequence\":{expected}")));
     }
 
     #[test]

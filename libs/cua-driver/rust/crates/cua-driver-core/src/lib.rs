@@ -72,6 +72,14 @@ pub fn parent_liveness_stdin_enabled() -> bool {
 }
 
 pub mod accessibility;
+pub mod active_context;
+pub mod default_apps;
+pub use cua_driver_contract::{
+    ActiveContext, ActiveContextInput, BrowserEngineFamily, BrowserPage, BrowserTab,
+    BrowserTabSelection, BrowserTabsStatus, BrowserWindowTabs, BrowserWindowTabsInput, DefaultApps,
+    PreferredApp, PreferredAppSource, ScreenLockInput, ScreenLockState, ScreenLockStatus,
+    SelectBrowserTabInput,
+};
 pub mod action_record;
 pub mod action_target;
 pub mod agent_cursor;
@@ -81,6 +89,8 @@ pub mod batch_tools;
 pub mod blocking;
 pub mod browser;
 pub mod build_info;
+pub mod capture_filter;
+pub use capture_filter::CaptureFilter;
 pub(crate) mod capture_registry;
 pub mod capture_runtime;
 pub mod capture_warmup;
@@ -90,7 +100,7 @@ pub mod driver;
 pub use driver::{
     Command, Driver, Grant, KillApp, ListApps, Outcome, Refusal, Request, Session, SnapshotRing,
 };
-pub use restrictions::{Decision, DeliveryPolicy, Restrictions, Rule};
+pub use restrictions::{Decision, DeliveryPolicy, ExcludedAppsPolicy, Restrictions, Rule};
 pub mod config_file;
 pub mod config_tools;
 pub mod control_settings;
@@ -102,6 +112,7 @@ pub mod cursor_shape;
 pub mod daemon;
 pub mod desktop_pointer;
 pub mod desktop_state;
+pub mod display_frame_info;
 pub mod drag_path;
 pub mod element_frame;
 pub mod element_query;

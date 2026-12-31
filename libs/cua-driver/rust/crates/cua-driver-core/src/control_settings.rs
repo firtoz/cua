@@ -4,7 +4,7 @@
 //! a reserved window, and whether its card is drawn. Read at every acquire, so
 //! a change applies to the next reservation without restarting the driver.
 
-use crate::config_file::{read_config_value, write_config_key};
+use crate::config_file::{self, read_config_value};
 use serde_json::{json, Map, Value};
 
 pub const SHARING_KEY: &str = "window_sharing";
@@ -102,23 +102,32 @@ pub fn check_config_args(args: &Value) -> Result<(), String> {
 }
 
 pub fn apply_config_args(args: &Value) -> Result<Vec<String>, String> {
+    let sharing = args
+        .get(SHARING_KEY)
+        .map(WindowSharing::parse)
+        .transpose()?;
+    let card = args.get(CARD_KEY).map(parse_card).transpose()?;
     let mut written = Vec::new();
-    if let Some(value) = args.get(SHARING_KEY) {
-        let mode = WindowSharing::parse(value)?;
-        write_config_key(SHARING_KEY, json!(mode.map(WindowSharing::as_str)))?;
-        written.push(format!(
-            "{SHARING_KEY}={}",
-            mode.unwrap_or_default().as_str()
-        ));
+    if sharing.is_none() && card.is_none() {
+        return Ok(written);
     }
-    if let Some(value) = args.get(CARD_KEY) {
-        let card = parse_card(value)?;
-        write_config_key("cursor", with_card(read_config_value("cursor"), card))?;
-        written.push(format!(
-            "{CARD_KEY}={}",
-            if card.unwrap_or(true) { "on" } else { "off" }
-        ));
-    }
+    config_file::update(|config| {
+        if let Some(mode) = sharing {
+            config.insert(SHARING_KEY.into(), json!(mode.map(WindowSharing::as_str)));
+            written.push(format!(
+                "{SHARING_KEY}={}",
+                mode.unwrap_or_default().as_str()
+            ));
+        }
+        if let Some(card) = card {
+            let cursor = with_card(config.remove("cursor"), card);
+            config.insert("cursor".into(), cursor);
+            written.push(format!(
+                "{CARD_KEY}={}",
+                if card.unwrap_or(true) { "on" } else { "off" }
+            ));
+        }
+    })?;
     Ok(written)
 }
 

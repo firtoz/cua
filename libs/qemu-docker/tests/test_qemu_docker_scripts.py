@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import tarfile
@@ -75,6 +76,12 @@ class ScriptTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, self.log.read_text(errors="replace"))
             time.sleep(0.02)
 
+    def wait_for_file(self, name):
+        deadline = time.monotonic() + 8
+        while not (self.tmp / name).exists():
+            self.assertLess(time.monotonic(), deadline, self.log.read_text(errors="replace"))
+            time.sleep(0.02)
+
 
 class EntrypointTest(ScriptTest):
     READY = "Container running"
@@ -85,8 +92,13 @@ class EntrypointTest(ScriptTest):
         vm.chmod(0o755)
         self.stub("ps", "echo dnsmasq")
         self.stub("grep", 'case "$1" in -oP) echo 192.0.2.1 ;; *) cat ;; esac')
-        self.stub("curl", 'echo "$*" >>"$CURL_LOG"; printf "%s" "$HTTP_STATUS"')
-        self.stub("sleep", "exec /bin/sleep 0.05")
+        # Like curl, fails without an answer; its status is 000 then.
+        self.stub(
+            "curl",
+            'echo "$*" >>"$CURL_LOG"; [ -z "$CURL_HANGS" ] || exec /bin/sleep 8;'
+            ' printf "%s" "$HTTP_STATUS"; [ "$HTTP_STATUS" != 000 ]',
+        )
+        self.stub("sleep", f'touch "{self.tmp}/sleeping"; exec /bin/sleep "${{SLEEP:-0.05}}"')
         self.stub("tail", "exec /bin/sleep 8")
         self.stub("find", "true")
         (self.tmp / "oem").mkdir(exist_ok=True)
@@ -109,6 +121,21 @@ class EntrypointTest(ScriptTest):
                 process.send_signal(signal.SIGTERM)
                 self.assertEqual(process.wait(timeout=5), 0)
                 self.assertTrue((self.tmp / "vm.stopped").exists())
+
+    def test_docker_stop_reaches_the_vm_while_it_boots(self):
+        for flavor in ("linux", "windows"):
+            for wait, env in (
+                ("curl.log", {"CURL_HANGS": "1"}),
+                ("sleeping", {"status": "000", "SLEEP": "8"}),
+            ):
+                with self.subTest(flavor, wait=wait):
+                    for name in ("vm.stopped", "curl.log", "sleeping"):
+                        (self.tmp / name).unlink(missing_ok=True)
+                    process = self.boot(flavor, **env)
+                    self.wait_for_file(wait)
+                    process.send_signal(signal.SIGTERM)
+                    self.assertEqual(process.wait(timeout=5), 0)
+                    self.assertTrue((self.tmp / "vm.stopped").exists())
 
     def test_the_container_ends_with_the_vm(self):
         process = self.boot("linux")
@@ -143,6 +170,40 @@ class EntrypointTest(ScriptTest):
                 self.wait_for_output(self.READY)
                 self.assertIn("--max-time 10", self.curl_log.read_text())
 
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    def test_the_answer_of_a_proxy_is_not_the_vm(self):
+        # A proxy answers 502 for a VM that does not listen yet.
+        asked = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                self.send_error(502)
+
+            def log_message(self, *args):
+                pass
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        # Bound but not listening: connections are refused.
+        closed = socket.socket()
+        self.addCleanup(closed.close)
+        closed.bind(("127.0.0.1", 0))
+        env = {
+            "http_proxy": f"http://127.0.0.1:{proxy.server_port}",
+            "CUA_ENV_PORT": str(closed.getsockname()[1]),
+        }
+        for flavor in ("linux", "windows"):
+            with self.subTest(flavor):
+                script = self.entrypoint(flavor)
+                self.stub("grep", 'case "$1" in -oP) echo 127.0.0.1 ;; *) cat ;; esac')
+                (self.tmp / "bin" / "curl").unlink()
+                self.start(script, **env)
+                self.wait_for_output("Waiting for cua-spacesd to be ready")
+                self.assertEqual(asked, [])
+
     def start_android(self, adb="", **env):
         runner = self.tmp / "vm"
         runner.write_text(VM.format(tmp=self.tmp))
@@ -152,18 +213,24 @@ class EntrypointTest(ScriptTest):
             f'case "$*" in {adb} devices) echo "emulator-5554 device" ;; *getprop*) echo 1 ;;'
             " *packages) echo com.example.cua.wallpaper ;; esac",
         )
+        # macOS has no timeout; every limit is a second here unless a test chooses another.
+        self.stub("timeout", 'shift 3; exec perl -e \'alarm shift; exec @ARGV\' "${LIMIT:-1}" "$@"')
         # The container can share the host's processes: only its own emulator is its business.
         self.stub("pkill", f'echo "$*" >>"{self.tmp}/pkill.log"')
         self.stub("sleep", "exec /bin/sleep 0.05")
         paths = {"/home/androidusr/docker-android/mixins/scripts/run.sh": str(runner)}
-        return self.start(
-            self.script("android/src/entry.sh", paths), EMULATOR_DEVICE="Phone", **env
-        )
+        return self.start(self.script("android/src/entry.sh", paths), **env)
 
     def android(self, adb=""):
         process = self.start_android(adb)
         self.wait_for_output("control it over ADB")
         return process
+
+    def test_the_emulator_gets_the_requested_device_or_the_default_one(self):
+        for env, device in (({}, "Nexus 5"), ({"EMULATOR_DEVICE": "Phone"}, "Phone")):
+            with self.subTest(device):
+                self.start_android(**env)
+                self.wait_for_output(f'Emulator "{device}" is ready')
 
     def test_android_leaves_other_emulators_alone(self):
         self.android()
@@ -187,6 +254,61 @@ class EntrypointTest(ScriptTest):
         )
         self.assertIn("already installed", self.log.read_text(encoding="utf-8"))
 
+    def test_the_wallpaper_app_may_read_the_images_it_is_given(self):
+        # Android 11 gives an app no storage access until someone grants it.
+        calls = self.tmp / "adb.log"
+        for state, adb in (("new", "*packages) ;;"), ("already installed", "")):
+            with self.subTest(state):
+                calls.unlink(missing_ok=True)
+                self.android(f'log) ;; esac; echo "$*" >>"{calls}"; case "$*" in {adb}')
+                self.assertIn(
+                    "shell pm grant com.example.cua.wallpaper"
+                    " android.permission.READ_EXTERNAL_STORAGE",
+                    calls.read_text().splitlines()[-1],
+                )
+
+    def test_an_adb_call_that_hangs_while_booting_is_repeated(self):
+        for call in ("devices", "*getprop*"):
+            with self.subTest(call):
+                hung = self.tmp / "hung"
+                hung.unlink(missing_ok=True)
+                self.start_android(
+                    f'{call}) [ -e "{hung}" ] || {{ touch "{hung}"; exec /bin/sleep 30; }};'
+                    ' case "$*" in devices) echo "emulator-5554 device" ;; *) echo 1 ;; esac ;;'
+                )
+                self.wait_for_output("control it over ADB")
+
+    def test_docker_stop_during_the_wallpaper_install_reaches_the_emulator(self):
+        installing = self.tmp / "installing"
+        process = self.start_android(
+            f'*packages) ;; install*) touch "{installing}"; exec /bin/sleep 8 ;;', LIMIT="60"
+        )
+        self.wait_for_file("installing")
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertTrue((self.tmp / "vm.stopped").exists())
+
+    def test_docker_stop_during_a_slow_adb_call_reaches_the_emulator(self):
+        # Every limit of an adb call is as long as the time docker stop allows, or longer.
+        for call, started in (
+            ("start-server", False),
+            ("devices", True),
+            ("*getprop*", True),
+            ("*packages", True),
+            ("*grant*", True),
+        ):
+            with self.subTest(call):
+                (self.tmp / "vm.stopped").unlink(missing_ok=True)
+                slow = self.tmp / "slow"
+                slow.unlink(missing_ok=True)
+                process = self.start_android(
+                    f'{call}) touch "{slow}"; exec /bin/sleep 8 ;;', LIMIT="60"
+                )
+                self.wait_for_file("slow")
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=4), 0)
+                self.assertEqual((self.tmp / "vm.stopped").exists(), started)
+
     def test_android_ends_with_the_status_of_the_emulator(self):
         process = self.android()
         (self.tmp / "vm.crash").touch()
@@ -197,6 +319,24 @@ class EntrypointTest(ScriptTest):
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertTrue((self.tmp / "vm.stopped").exists())
+
+
+class AndroidHealthTest(ScriptTest):
+    def test_only_an_emulator_that_adb_can_use_is_healthy(self):
+        for name in ("Dockerfile", "dev.Dockerfile"):
+            text = (ROOT / "android" / name).read_text(encoding="utf-8")
+            check = re.search(r"HEALTHCHECK .*\\\n\s+CMD (.*)", text).group(1)
+            for state, healthy in (
+                ("emulator-5554\\tdevice", True),
+                ("emulator-5554\\toffline", False),
+                ("emulator-5554\\tunauthorized", False),
+                ("", False),
+            ):
+                with self.subTest(name, state=state):
+                    self.stub("adb", f'printf "List of devices attached\\n{state}\\n\\n"')
+                    env = {"PATH": f"{self.tmp}/bin:{os.environ['PATH']}"}
+                    result = subprocess.run(["sh", "-c", check], env=env)
+                    self.assertEqual(result.returncode == 0, healthy)
 
 
 class LinuxSetupTest(ScriptTest):
@@ -288,6 +428,18 @@ class LinuxSetupTest(ScriptTest):
         self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o640)
         # The token was never written first and restricted later.
         self.assertFalse((self.tmp / "chown.log").exists())
+
+    @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
+    def test_no_readable_copy_of_a_chosen_token_is_left(self):
+        (self.oem / "env-token").write_text("chosen")
+        self.assertEqual(self.install_spacesd(), 0, self.log.read_text())
+        token = self.tmp / "etc" / "cua" / "env-token"
+        self.assertEqual(token.read_text(), "chosen")
+        self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o640)
+        self.assertFalse((self.oem / "env-token").exists())
+        # Running setup again keeps the token.
+        self.assertEqual(self.install_spacesd(), 0, self.log.read_text())
+        self.assertEqual(token.read_text(), "chosen")
 
     @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
     def test_spacesd_with_another_checksum_is_refused(self):
@@ -395,6 +547,13 @@ class WindowsSetupTest(unittest.TestCase):
             # Its install script has no fixed version, so nothing to check it against.
             self.assertNotRegex(text, r"(?i)choco", path.name)
 
+    def test_starting_the_spacesd_task_again_adds_no_second_daemon(self):
+        setup = (WINDOWS_SETUP / "setup-spacesd.ps1").read_text(encoding="utf-8")
+        # The task runs as long as its wrapper, so the wrapper must wait for the daemon loop.
+        self.assertRegex(setup, r'(?m)^objShell\.Run ".*\$StartScript.*", 0, True$')
+        self.assertIn("-MultipleInstances IgnoreNew", setup)
+        self.assertIn("-ExecutionTimeLimit ([TimeSpan]::Zero)", setup)
+
     def test_gimp_is_looked_up_where_its_installer_puts_it(self):
         tools = json.loads((WINDOWS_SETUP / "tools_config.json").read_text(encoding="utf-8"))
         major, minor = re.search(r"gimp-(\d+)\.(\d+)", tools["GIMP"]["mirrors"][0]).groups()
@@ -441,11 +600,54 @@ class WindowsSetupTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertRegex((root / "token").read_bytes().decode(), rf"\A{expected}\Z")
                 self.assertTrue((root / "acl").exists(), "every local user can read the token")
+                self.assertFalse((root / "env-token").exists(), "a readable copy is left")
                 self.assertEqual((root / "size").read_text().strip(), "0")
                 self.assertEqual(
                     (root / "acl").read_text().strip(),
                     f"{root}/token /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F Docker:R",
                 )
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_every_benchmark_app_is_installed_on_a_new_machine(self):
+        setup = (WINDOWS_SETUP / "setup.ps1").read_text(encoding="utf-8")
+        apps = setup[setup.index("if ($installWinarenaApps) {") :]
+        result = self.pwsh(
+            f"""
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = 'Continue'
+            Import-Module '{WINDOWS_SETUP / "setup-utils.psm1"}'
+            # Nothing is installed yet, and every download works.
+            function Test-Path {{ $false }}
+            function Get-Command {{ }}
+            function Get-WmiObject {{ }}
+            function Get-ChildItem {{ }}
+            function New-Item {{ }}
+            function Set-ItemProperty {{ }}
+            function Remove-Item {{ }}
+            function Add-ToEnvPath {{ }}
+            function 7z {{ }}
+            function Invoke-DownloadFileFromAvailableMirrors {{ $true }}
+            function Start-Process {{ Write-Host "RUN $args" }}
+            $env:TEMP = 'T'
+            $installWinarenaApps = $true
+            $toolsList = Get-Tools -toolsConfigJson (Get-Content -Raw '{WINDOWS_SETUP}/tools_config.json')
+            {apps}
+            """
+        )
+        output = result.stdout + result.stderr
+        # ffmpeg is an archive. Git is installed before the others.
+        for installer in (
+            "7_zip.exe",
+            "chrome_installer.exe",
+            "libreOffice_installer.msi",
+            "vlc_installer.exe",
+            "gimp_installer.exe",
+            "VSCodeSetup.exe",
+            "ThunderbirdSetup.exe",
+        ):
+            with self.subTest(installer):
+                self.assertRegex(output, rf"RUN .*{re.escape(installer)}")
+        self.assertNotIn("already installed", output)
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
     def test_powershell_scripts_parse(self):

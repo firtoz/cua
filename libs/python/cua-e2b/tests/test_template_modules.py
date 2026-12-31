@@ -14,6 +14,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 from datetime import datetime
 from pathlib import Path
@@ -104,6 +105,8 @@ def test_log_entries_strip_ansi_and_print_like_e2bs():
     entry = e2b.LogEntry(now, "info", "\x1b[31mred\x1b[0m text \x1b]0;title\x07")
     assert entry.message == "red text "
     assert str(entry) == "[2026-01-02T03:04:05] [info] red text "
+    link = "\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ and more"  # ended by ESC \\, not BEL
+    assert e2b.LogEntry(now, "info", link + " \x1b]0;t\x07end").message == "link and more end"
     assert e2b.LogEntryStart(now, message="s").level == "debug"
     assert e2b.LogEntryEnd(timestamp=now, message="e").level == "debug"
 
@@ -880,6 +883,31 @@ async def test_a_missing_start_dependency_fails_the_ready_check_step(backend):
             await AsyncTemplate.build(t, "never")
     finally:
         _engine.READY_TIMEOUT_S = saved
+
+
+async def test_a_ready_command_may_take_as_long_as_the_ready_check(backend):
+    backend.permissive = True
+    ready = readycmd.wait_for_timeout(60_000).get_cmd()
+    await AsyncTemplate.build(base_template().set_start_cmd("echo up", ready), "slow")
+    (machine,) = backend.machines.values()
+    (check,) = [s for s in machine.spawned if s["argv"][-1] == ready]
+    assert 60_000 < check["timeout_ms"] <= _engine.READY_TIMEOUT_S * 1000
+
+
+async def test_copy_keeps_the_mode_of_a_directory(backend, tmp_path):
+    (tmp_path / "d" / "private").mkdir(parents=True)
+    (tmp_path / "d" / "private" / "key").write_text("k")
+    os.chmod(tmp_path / "d" / "private", 0o700)
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o")
+    commands = ran(await _copy_machine(backend, tmp_path, t))
+    (made,) = [c for c in commands if "mkdir" in c and "/o/private" in c]
+    root = tmp_path / "guest"
+    subprocess.run(["sh", "-c", made.replace("/o/", f"{root}/o/")], check=True)
+    assert (root / "o" / "private").stat().st_mode & 0o777 == 0o700
+    # one that is there already keeps its own, as in Docker
+    os.chmod(root / "o" / "private", 0o750)
+    subprocess.run(["sh", "-c", made.replace("/o/", f"{root}/o/")], check=True)
+    assert (root / "o" / "private").stat().st_mode & 0o777 == 0o750
 
 
 async def test_build_in_background_returns_at_once_and_is_followed_by_status(backend):

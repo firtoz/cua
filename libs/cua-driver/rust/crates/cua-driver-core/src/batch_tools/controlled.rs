@@ -131,6 +131,7 @@ mod tests {
             tool,
             args,
             window: None,
+            explicit_window_id: false,
         }
     }
     #[test]

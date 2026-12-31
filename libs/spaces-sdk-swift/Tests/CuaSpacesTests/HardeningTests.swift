@@ -250,7 +250,52 @@ private func eventually(_ what: String, _ check: () async -> Bool) async {
         #expect(throws: SpacesError.self, "a link to nothing is no file") { try TransferLimits.none.check([link]) }
     }
 
+    // MARK: - Rosters
+
+    /// `.max` is the natural "refresh them all", on every tick: the third one
+    /// used to overflow the rotation and stop the app.
+    @Test func aRosterCanRotateThroughEveryRunAtOnce() async throws {
+        let space = try await space()
+        var ids: Set<RunID> = []
+        for prompt in ["a", "b", "c"] { ids.insert(try await space.startAgent(prompt: prompt).id) }
+        let policy = RosterPolicy(interval: .milliseconds(5), rotateUnwatched: .max)
+        var ticks = 0
+        for await update in space.agents.live(policy) {
+            #expect(update.rotated == ids)
+            ticks += 1
+            if ticks == 4 { break }
+        }
+        #expect(ticks == 4)
+    }
+
+    // MARK: - A Space added again
+
+    /// Adding a Space again is how its token is replaced: what was cached
+    /// under the old one is not used again.
+    @Test func addingASpaceAgainDropsWhatItsOldTokenOpened() async throws {
+        let backend = FakeSpacesBackend()
+        let connection = SpacesConnection(transport: backend)
+        let first = try await connection.add(url: "http://10.0.0.5:3211", token: "old")
+        _ = try await first.streamEndpoint()
+        _ = try await first.streamEndpoint()
+        #expect(await backend.callCount("stream_endpoint") == 1)
+        let again = try await connection.add(url: "http://10.0.0.5:3211", token: "new")
+        #expect(again.id == first.id)
+        _ = try await again.streamEndpoint()
+        #expect(await backend.callCount("stream_endpoint") == 2, "minted with the new token")
+    }
+
     // MARK: - Run metadata
+
+    /// A value is anybody's text too (a chat's title): one holding the marker
+    /// must not cost the run the rest of its metadata.
+    @Test(arguments: ["<!--cua-spaces-meta:", "a <!--cua-spaces-meta:bot=admin--> b", "%3C%21--", "<!--->"])
+    func aMarkerInsideAValueIsOnlyThatValue(_ title: String) {
+        let metadata = ["bot": "guest", "title": title, "zone": "eu"]
+        let encoded = RunMetadata.encode(prompt: "Sum up", metadata: metadata)
+        #expect(RunMetadata.decode(from: encoded) == metadata)
+        #expect(RunMetadata.strip(encoded) == "Sum up")
+    }
 
     /// A prompt is anybody's text: a marker inside it never names the run.
     @Test func aMarkerInsideThePromptIsNotTheRunsMetadata() async throws {
@@ -281,6 +326,29 @@ private func eventually(_ what: String, _ check: () async -> Bool) async {
         #expect(throws: SpacesError.self) { try manifest.approving([unflagged], into: space) }
         let agreed = try manifest.approving([unflagged], into: space, acknowledgingSensitiveItems: true)
         #expect(agreed.acknowledgedSensitive, "the server is told it is sensitive")
+    }
+
+    // MARK: - Uploads and saved routines
+
+    /// An upload sends what a symlink points at, and says so.
+    @Test func anUploadedLinkReportsTheBytesItSent() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("report.txt")
+        try Data(repeating: 65, count: 5_000).write(to: file)
+        let link = folder.appendingPathComponent("latest.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let sent = try await space().upload([file, link], to: .collisionSafeDefault)
+        #expect(sent.map(\.byteCount) == [5_000, 5_000])
+        #expect(sent.map(\.name) == ["report.txt", "latest.txt"])
+    }
+
+    /// A routine file edited by hand can hold any weekday.
+    @Test(arguments: [(1, "Sunday"), (7, "Saturday"), (8, "Sunday"), (0, "Sunday"), (-3, "Sunday"),
+                      (Int.min, "Sunday")])
+    func aSavedWeekdayAlwaysHasAName(_ weekday: Int, _ name: String) {
+        #expect(RoutineSchedule.weekdayName(weekday) == name)
     }
 }
 

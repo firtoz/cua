@@ -42,6 +42,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth_log::Reason;
+use crate::connector::ConnectorClient;
 use crate::directory::MachineRecord;
 use crate::grants::TicketInfo;
 use crate::oidc::{Identity, OidcValidator, TokenError};
@@ -70,6 +71,10 @@ struct State {
     /// The requests holding each account, by [`Scope::id`], and what ends
     /// them.
     held: HashMap<String, HashMap<u64, CancellationToken>>,
+    /// The addresses found for accounts whose erasure has not finished
+    /// ([`Erasures::remember_emails`]).
+    #[cfg(feature = "hosted")]
+    emails: HashMap<String, Vec<String>>,
 }
 
 /// The accounts being erased and the requests that hold accounts. Its lock is
@@ -257,6 +262,27 @@ impl Erasures {
     }
 }
 
+#[cfg(feature = "hosted")]
+impl Erasures {
+    /// Keeps the addresses an erasure of `account` found until it finishes
+    /// ([`Self::forget_emails`]). The stores that hold them are erased one by
+    /// one, so a second try no longer finds them all. Lost with the process.
+    pub(crate) fn remember_emails(&self, account: &str, emails: &[String]) {
+        let mut state = self.state.lock().expect("erasures");
+        state.emails.insert(account.to_owned(), emails.to_vec());
+    }
+
+    /// What an unfinished erasure of `account` found.
+    pub(crate) fn remembered_emails(&self, account: &str) -> Vec<String> {
+        let state = self.state.lock().expect("erasures");
+        state.emails.get(account).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn forget_emails(&self, account: &str) {
+        self.state.lock().expect("erasures").emails.remove(account);
+    }
+}
+
 /// Keeps an account out while it is erased ([`Relay::begin_erase`]).
 #[must_use = "the account may come back once this is dropped"]
 pub struct EraseGuard {
@@ -365,6 +391,19 @@ impl Relay {
         self.admit(&who)
             .map_err(|Erased| oidc.refusal(token, Reason::AccountErased, ERASED.to_owned()))?;
         Ok(who)
+    }
+
+    /// The account and the chat behind the remote gateway's token
+    /// ([`crate::connector`]). The only way a request may turn one into them.
+    pub(crate) async fn connector_for_token(
+        &self,
+        oidc: &OidcValidator,
+        token: &str,
+    ) -> Result<(Identity, ConnectorClient), TokenError> {
+        let (who, client) = oidc.validate_connector(token).await?;
+        self.admit(&who)
+            .map_err(|Erased| oidc.refusal(token, Reason::AccountErased, ERASED.to_owned()))?;
+        Ok((who, client))
     }
 
     /// The machine behind a machine token, which acts for its owner.
@@ -541,6 +580,7 @@ mod tests {
             for (line, code) in text.lines().enumerate() {
                 assert!(
                     !code.contains("oidc.validate(")
+                        && !code.contains("oidc.validate_connector(")
                         && !code.contains("directory.machine_for_token("),
                     "{name}:{} accepts a credential past the erasure check",
                     line + 1

@@ -380,7 +380,12 @@ fn open_vptr_session_on(
     }
 
     let vptr = mgr.create_virtual_pointer(Some(&seat), &client.qh(), ());
-    let output = (client.state.output_w, client.state.output_h);
+    let output = client
+        .state
+        .outputs
+        .all
+        .first()
+        .map_or((0, 0), |o| o.rect.oriented_mode());
     let (origin_x, origin_y, output_w, output_h) = match snapshot {
         Some(snapshot) => select_virtual_pointer_space(output, snapshot.pointer),
         None => virtual_pointer_space(output)?,
@@ -441,10 +446,11 @@ pub(super) fn event_time_ms() -> u32 {
 
 /// Click in the window a [`crate::interaction::ForegroundGuard`] holds in front. wlroots keeps its
 /// native virtual-pointer path.
-/// If that path is unavailable and libei needs a potentially blocking portal
-/// readiness wait, take the exact target to the front again *after* readiness so
-/// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
-/// the actual libei dispatch.
+/// When libei runs instead and no input gate is armed, re-acquire the guard
+/// after the potentially blocking portal readiness wait so GNOME/Sway ownership
+/// and focus are freshly verified immediately before dispatch. When the caller
+/// already holds an input gate for the target window (KWin), dispatch directly
+/// inside it rather than re-arming a second gate.
 pub(crate) fn click_focused(
     req: Request<'_>,
     at: AimedPoint,
@@ -457,15 +463,43 @@ pub(crate) fn click_focused(
         || {
             let (x, y) = at.point;
             libei::wait_pointer_ready()?;
-            if let Some(target) = req.target {
-                let mode = crate::interaction::session_policy().click_of(button);
-                let options = crate::input::ForegroundOptions::pointer();
-                return crate::interaction::ForegroundGuard::acquire(req, target, options, mode)?
-                    .run(|req| libei_click(req, x, y, count, button));
-            }
-            libei_click(req, x, y, count, button)
+            click_focused_libei(req, x, y, count, button)
         },
     )
+}
+
+#[cfg(feature = "portal-input")]
+fn click_focused_libei(
+    req: Request<'_>,
+    x: i32,
+    y: i32,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<()> {
+    if let Some(target) = req.target {
+        if let Some(gate) = req.gate {
+            if gate.window() != Some(target.id) {
+                match gate.window() {
+                    Some(armed) => anyhow::bail!(
+                        "foreground_unavailable: input is already bound to window {armed}; \
+                         refusing input to window {}",
+                        target.id
+                    ),
+                    None => anyhow::bail!(
+                        "foreground_unavailable: input is already bound to desktop scope; \
+                         refusing input to window {}",
+                        target.id
+                    ),
+                }
+            }
+            return libei_click(req, x, y, count, button);
+        }
+        let mode = crate::interaction::session_policy().click_of(button);
+        let options = crate::input::ForegroundOptions::pointer();
+        return crate::interaction::ForegroundGuard::acquire(req, target, options, mode)?
+            .run(|req| libei_click(req, x, y, count, button));
+    }
+    libei_click(req, x, y, count, button)
 }
 
 /// Why no pointer route may click an element of `window_id`, asked before the
@@ -773,7 +807,7 @@ impl CursorReadoutRoute {
                 // The registry holds layout coordinates; a KWin or Mutter
                 // desktop frame can start elsewhere, and agents read this in
                 // that frame.
-                let frame = logical_desktop_layout()
+                let frame = logical_desktop_layout(false)
                     .map_err(|e| anyhow::anyhow!("Could not read the desktop layout: {e:#}"))?
                     .map(|l| l.frame);
                 let in_frame =
@@ -1596,7 +1630,7 @@ pub(super) mod tests {
 
             sess.sync().unwrap();
             assert_eq!(
-                (sess.client.state.output_w, sess.client.state.output_h),
+                sess.client.state.outputs.all[0].rect.oriented_mode(),
                 (720, 1280)
             );
             sess.finish().unwrap();
@@ -1630,16 +1664,12 @@ pub(super) mod tests {
             )
             .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (1366, 768));
-            assert_eq!(sess.client.state.output_transform, 0);
-            assert_eq!(sess.client.state.output_name.as_deref(), Some("eDP-1"));
-            let names: Vec<_> = sess
-                .client
-                .state
-                .outputs
-                .iter()
-                .map(|(_, name)| name.as_deref())
-                .collect();
-            assert_eq!(names, vec![Some("eDP-1"), Some("HDMI-1")]);
+            let outputs = &sess.client.state.outputs.all;
+            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs[0].rect.name, "eDP-1");
+            assert_eq!(outputs[0].rect.transform, 0);
+            assert_eq!(outputs[1].rect.name, "HDMI-1");
+            assert_eq!(outputs[1].rect.oriented_mode(), (480, 640));
             sess.finish().unwrap();
             compositor.join().unwrap();
         }
@@ -1660,6 +1690,93 @@ pub(super) mod tests {
             )));
             assert!(is_current_output_mode(WEnum::Unknown(0b101)));
             assert!(!is_current_output_mode(WEnum::Unknown(0b100)));
+        }
+    }
+
+    #[cfg(feature = "portal-input")]
+    mod gated_libei_click_tests {
+        use super::*;
+        use crate::wayland::libei::local_eis::{record, Emitted};
+        use cua_driver_core::desktop_state::Window;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeGate {
+            window: Option<u64>,
+            holds_calls: AtomicUsize,
+            activate_calls: AtomicUsize,
+        }
+
+        impl FakeGate {
+            fn new(window: Option<u64>) -> Self {
+                Self {
+                    window,
+                    holds_calls: AtomicUsize::new(0),
+                    activate_calls: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl InputGate for FakeGate {
+            fn window(&self) -> Option<u64> {
+                self.window
+            }
+
+            fn holds(&self, _req: Request<'_>) -> anyhow::Result<()> {
+                self.holds_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn activate(&self, _req: Request<'_>, _pid: Option<u32>) -> anyhow::Result<()> {
+                self.activate_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn armed_gate_for_target_window_clicks_directly_without_reactivating() {
+            let gate = FakeGate::new(Some(42));
+            let req = Request {
+                target: Some(Window { pid: 1001, id: 42 }),
+                gate: Some(&gate),
+                ..Request::default()
+            };
+            let (result, events) = record(|| click_focused_libei(req, 350, 220, 1, 1));
+            result.unwrap();
+            assert_eq!(gate.holds_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(gate.activate_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                events,
+                vec![
+                    Emitted::Motion("wide".into(), 350.0, 220.0),
+                    Emitted::Motion("wide".into(), 350.0, 220.0),
+                    Emitted::Button(BTN_LEFT, true),
+                    Emitted::Button(BTN_LEFT, false),
+                ]
+            );
+        }
+
+        #[test]
+        fn armed_gate_for_different_window_refuses_without_emitting_input() {
+            for armed in [Some(99), None] {
+                let gate = FakeGate::new(armed);
+                let req = Request {
+                    target: Some(Window { pid: 1001, id: 42 }),
+                    gate: Some(&gate),
+                    ..Request::default()
+                };
+                let (result, events) = record(|| click_focused_libei(req, 350, 220, 1, 1));
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.starts_with("foreground_unavailable: input is already bound to "),
+                    "{err}"
+                );
+                assert!(
+                    events.is_empty(),
+                    "must emit nothing on mismatch: {events:?}"
+                );
+                assert_eq!(gate.holds_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(gate.activate_calls.load(Ordering::Relaxed), 0);
+            }
         }
     }
 }

@@ -10,6 +10,7 @@
 use anyhow::{bail, Result};
 use image::{ImageBuffer, ImageFormat};
 mod export;
+mod png_bands;
 pub use export::*;
 
 /// Byte order of a packed pixel. X is unused padding, never alpha.
@@ -17,6 +18,7 @@ pub use export::*;
 pub enum PixelFormat {
     #[default]
     Rgba8,
+    Rgbx8,
     Bgra8,
     Bgrx8,
 }
@@ -26,6 +28,7 @@ impl PixelFormat {
     pub fn rgba(self, [a, g, b, last]: [u8; 4]) -> [u8; 4] {
         match self {
             Self::Rgba8 => [a, g, b, last],
+            Self::Rgbx8 => [a, g, b, 255],
             Self::Bgra8 => [b, g, a, last],
             Self::Bgrx8 => [b, g, a, 255],
         }
@@ -90,6 +93,44 @@ impl RgbaFrame {
             bail!("RgbaFrame: invalid dimensions w={w} h={h}");
         }
         Ok((w, h))
+    }
+
+    /// Read a pixel of a validated frame in visual channel order.
+    #[inline]
+    pub fn rgba_at(&self, x: u32, y: u32) -> [u8; 4] {
+        let index = y as usize * self.width as usize + x as usize;
+        self.format.rgba(self.pixels.as_chunks::<4>().0[index])
+    }
+
+    /// Stream canonical colors to a digest or a lossless encoder without
+    /// allocating or changing a whole frame. X padding is always opaque.
+    pub fn write_rgba(&self, mut out: impl std::io::Write) -> Result<()> {
+        self.dimensions()?;
+        if self.format == PixelFormat::Rgba8 {
+            out.write_all(&self.pixels)?;
+            return Ok(());
+        }
+        let mut scratch = [0; 4096];
+        for chunk in self.pixels.chunks(scratch.len()) {
+            let bytes = &mut scratch[..chunk.len()];
+            for (dst, &src) in bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(chunk.as_chunks::<4>().0)
+            {
+                *dst = self.format.rgba(src);
+            }
+            out.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the caller's cap once, reusing the native allocation when it fits.
+    pub fn into_capped(self, max_dim: u32) -> Result<Self> {
+        Ok(self
+            .downscaled_to(max_dim)?
+            .map_or(self, |(frame, _)| frame))
     }
 
     /// Crop native bytes without interpreting padding or changing channel order.
@@ -367,12 +408,52 @@ fn build_lanczos3_weights(src_len: usize, dst_len: usize) -> FilterWeights {
     FilterWeights { bounds, values }
 }
 
+/// Most threads one frame is processed on, the calling thread included.
+const MAX_WORKERS: usize = 4;
+/// Source pixels that keep one thread busy for well over the cost of starting it.
+const PIXELS_PER_WORKER: usize = 1 << 18;
+
+/// The threads worth using to resize or encode a frame of this many pixels.
+fn workers_for(pixels: usize) -> usize {
+    let workers = (pixels / PIXELS_PER_WORKER).min(MAX_WORKERS);
+    if workers > 1 {
+        workers.min(std::thread::available_parallelism().map_or(1, usize::from))
+    } else {
+        1
+    }
+}
+
+/// Run `work` on every item, on the calling thread and `workers - 1` helpers.
+///
+/// Items are taken on demand, so a slow core does not hold up the rest, and
+/// the calling thread finishes alone if no helper could start.
+fn on_threads<T>(
+    workers: usize,
+    name: &str,
+    items: impl Iterator<Item = T> + Send,
+    work: impl Fn(T) + Sync,
+) {
+    let items = std::sync::Mutex::new(items);
+    let run = || loop {
+        let next = items.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some(item) = next else { break };
+        work(item);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let helper = std::thread::Builder::new().name(name.into());
+            if helper.spawn_scoped(scope, run).is_err() {
+                break;
+            }
+        }
+        run();
+    });
+}
+
 /// Safe, fused row-by-row separable Lanczos3 resizer for RGBA8 buffers.
 ///
-/// Computes one vertically resampled scanline at a time in Q4 `i32` precision
-/// (matching `image`'s unclamped vertical-then-horizontal `Rgba32FImage` pass
-/// without the full-frame intermediate allocation or column-striding reads),
-/// then immediately convolves it horizontally into the output row.
+/// Output rows depend only on the source, so large frames are resized in bands
+/// on a few threads. The arithmetic is integer: every split gives the same bytes.
 #[cfg(any(not(debug_assertions), test))]
 fn resize_rgba8_lanczos3_fixed(
     src: &[u8],
@@ -381,19 +462,54 @@ fn resize_rgba8_lanczos3_fixed(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let vw = build_lanczos3_weights(sh, dh);
-    let hw = build_lanczos3_weights(sw, dw);
-    let src_stride = sw * 4;
-    let dst_stride = dw * 4;
-    let mut dst = vec![0u8; dst_stride * dh];
-    let mut acc = vec![0i32; src_stride];
+    let workers = workers_for(src.len() / 4);
+    resize_rgba8_lanczos3_on(workers, src, (src_w, src_h), (dst_w, dst_h))
+}
 
-    for (out_y, dst_row) in dst.chunks_exact_mut(dst_stride).enumerate() {
-        let (top, voff, vcnt) = vw.bounds[out_y];
+#[cfg(any(not(debug_assertions), test))]
+fn resize_rgba8_lanczos3_on(
+    workers: usize,
+    src: &[u8],
+    (src_w, src_h): (u32, u32),
+    (dst_w, dst_h): (u32, u32),
+) -> Vec<u8> {
+    let vertical = build_lanczos3_weights(src_h as usize, dst_h as usize);
+    let horizontal = build_lanczos3_weights(src_w as usize, dst_w as usize);
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    let mut dst = vec![0u8; dst_stride * dst_h as usize];
+    if workers <= 1 {
+        resize_rows(src, src_stride, &vertical, &horizontal, 0, &mut dst);
+        return dst;
+    }
+
+    let band_rows = (dst_h as usize).div_ceil(workers * 4);
+    let bands = dst.chunks_mut(dst_stride * band_rows).enumerate();
+    on_threads(workers, "cua-resize", bands, |(band, rows)| {
+        let first = band * band_rows;
+        resize_rows(src, src_stride, &vertical, &horizontal, first, rows);
+    });
+    dst
+}
+
+/// Resize into `dst`, whole output rows starting at row `first`.
+///
+/// Computes one vertically resampled scanline at a time in Q4 `i32` precision
+/// (matching `image`'s unclamped vertical-then-horizontal `Rgba32FImage` pass
+/// without the full-frame intermediate allocation or column-striding reads),
+/// then immediately convolves it horizontally into the output row.
+#[cfg(any(not(debug_assertions), test))]
+fn resize_rows(
+    src: &[u8],
+    src_stride: usize,
+    vw: &FilterWeights,
+    hw: &FilterWeights,
+    first: usize,
+    dst: &mut [u8],
+) {
+    let mut acc = vec![0i32; src_stride];
+    let rows = dst.chunks_exact_mut(hw.bounds.len() * 4);
+    for (dst_row, &(top, voff, vcnt)) in rows.zip(&vw.bounds[first..]) {
         acc.fill(LANCZOS_INTER_HALF);
         // Fold two source rows per accumulator update to halve row traffic.
         let weights = &vw.values[voff..voff + vcnt];
@@ -436,7 +552,6 @@ fn resize_rgba8_lanczos3_fixed(
             dpx[3] = (a >> LANCZOS_FINAL_SHIFT).clamp(0, 255) as u8;
         }
     }
-    dst
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
@@ -468,6 +583,17 @@ mod tests {
         }
     }
 
+    // Independent reference for parity with the old PNG-first path.
+    // Use the expected geometry, without running the new cap logic.
+    fn png_reference(png: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let frame = RgbaFrame::from_png(png).unwrap();
+        if (width, height) == (frame.width, frame.height) {
+            return png.to_vec();
+        }
+        let pixels = resize_rgba8(&frame.pixels, frame.width, frame.height, width, height);
+        encode_rgba_to_png(&pixels, width, height).unwrap()
+    }
+
     #[test]
     fn png_from_raw_pixels_is_byte_identical_to_the_png_round_trip() {
         let frame = gradient_frame(300, 200);
@@ -477,7 +603,8 @@ mod tests {
                 .clone()
                 .encode(max_dim, ScreenshotEncoding::Png)
                 .unwrap();
-            let expected = resize_png_if_needed(&png, max_dim).unwrap();
+            let (ew, eh) = capped_dimensions(frame.width, frame.height, max_dim);
+            let expected = png_reference(&png, ew, eh);
             assert_eq!(bytes, expected, "max_dim {max_dim}");
             assert_eq!((w, h), png_dimensions(&expected).unwrap());
         }
@@ -594,31 +721,24 @@ mod tests {
     }
 
     #[test]
-    fn resize_no_op_when_within_bound() {
-        let rgba = vec![0u8; 10 * 10 * 4];
-        let png = encode_rgba_to_png(&rgba, 10, 10).unwrap();
-        let resized = resize_png_if_needed(&png, 100).unwrap();
-        // Returned bytes should match the input exactly (no re-encode).
-        assert_eq!(resized, png);
-    }
-
-    #[test]
-    fn resize_no_op_when_max_dim_zero() {
-        let rgba = vec![0u8; 100 * 100 * 4];
-        let png = encode_rgba_to_png(&rgba, 100, 100).unwrap();
-        let resized = resize_png_if_needed(&png, 0).unwrap();
-        assert_eq!(resized, png);
+    fn no_resize_keeps_the_original_native_allocation() {
+        for cap in [0, 100, 200] {
+            let mut frame = gradient_frame(100, 60);
+            frame.format = PixelFormat::Rgbx8;
+            let original = frame.pixels.as_ptr();
+            let capped = frame.into_capped(cap).unwrap();
+            assert_eq!(capped.pixels.as_ptr(), original);
+            assert_eq!(capped.format, PixelFormat::Rgbx8);
+        }
     }
 
     #[test]
     fn resize_downscales_to_long_edge() {
-        // 200x100 → max_dim=50 → 50x25 (long edge dictates).
-        let rgba = vec![0u8; 200 * 100 * 4];
-        let png = encode_rgba_to_png(&rgba, 200, 100).unwrap();
-        let resized = resize_png_if_needed(&png, 50).unwrap();
-        let (w, h) = png_dimensions(&resized).unwrap();
-        assert_eq!(w, 50);
-        assert_eq!(h, 25);
+        let mut frame = gradient_frame(200, 100);
+        frame.format = PixelFormat::Bgrx8;
+        let resized = frame.into_capped(50).unwrap();
+        assert_eq!(resized.dimensions().unwrap(), (50, 25));
+        assert_eq!(resized.format, PixelFormat::Bgrx8);
     }
 
     #[test]
@@ -627,7 +747,8 @@ mod tests {
         let png = encode_rgba_to_png(&frame.pixels, frame.width, frame.height).unwrap();
         for (x, y) in [(0.0, 0.0), (60.4, 45.6), (119.0, 89.0)] {
             let marked = crosshair_png(frame.clone(), x, y).unwrap();
-            assert_eq!(marked, crosshair_png_bytes(&png, x, y).unwrap());
+            let decoded = RgbaFrame::from_png(&png).unwrap();
+            assert_eq!(marked, crosshair_png(decoded, x, y).unwrap());
             assert_ne!(marked, png);
         }
         assert!(crosshair_png(frame, 120.0, 0.0).is_err());
@@ -635,7 +756,7 @@ mod tests {
 
     #[test]
     fn crosshair_rejects_invalid_centers_instead_of_clamping_to_an_edge() {
-        let png = encode_rgba_to_png(&vec![0u8; 40 * 40 * 4], 40, 40).unwrap();
+        let frame = gradient_frame(40, 40);
         for point in [
             (-1.0, 20.0),
             (20.0, -1.0),
@@ -644,10 +765,10 @@ mod tests {
             (f64::NAN, 20.0),
             (20.0, f64::INFINITY),
         ] {
-            assert!(crosshair_png_bytes(&png, point.0, point.1).is_err());
+            assert!(crosshair_png(frame.clone(), point.0, point.1).is_err());
         }
-        assert!(crosshair_png_bytes(&png, 0.0, 0.0).is_ok());
-        assert!(crosshair_png_bytes(&png, 39.0, 39.0).is_ok());
+        assert!(crosshair_png(frame.clone(), 0.0, 0.0).is_ok());
+        assert!(crosshair_png(frame, 39.0, 39.0).is_ok());
     }
 
     #[test]
@@ -684,7 +805,7 @@ mod tests {
 
     #[test]
     fn native_formats_match_rgba_at_encoding_boundaries() {
-        for format in [PixelFormat::Bgra8, PixelFormat::Bgrx8] {
+        for format in [PixelFormat::Bgra8, PixelFormat::Bgrx8, PixelFormat::Rgbx8] {
             let mut native = gradient_frame(57, 39);
             native.format = format;
             let mut reference = native.clone();
@@ -696,21 +817,34 @@ mod tests {
                 .enumerate()
             {
                 src[3] = index as u8;
-                dst.copy_from_slice(&[
-                    src[2],
-                    src[1],
-                    src[0],
-                    if format == PixelFormat::Bgrx8 {
+                if format == PixelFormat::Rgbx8 {
+                    dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+                } else {
+                    let alpha = if format == PixelFormat::Bgrx8 {
                         255
                     } else {
                         src[3]
-                    },
-                ]);
+                    };
+                    dst.copy_from_slice(&[src[2], src[1], src[0], alpha]);
+                }
             }
+            let mut canonical = Vec::new();
+            native.write_rgba(&mut canonical).unwrap();
+            assert_eq!(canonical, reference.pixels);
             assert_eq!(
                 native.clone().into_png().unwrap(),
                 reference.clone().into_png().unwrap()
             );
+            // A 57-pixel row straddles the streaming encoder's scratch chunks.
+            let jpeg = ScreenshotEncoding::Jpeg { quality: 85 };
+            let original = native.clone();
+            let png = native.encode_pixels(ScreenshotEncoding::Png).unwrap();
+            assert_eq!(RgbaFrame::from_png(&png.bytes).unwrap(), reference);
+            assert_eq!(
+                native.encode_pixels(jpeg).unwrap(),
+                reference.encode_pixels(jpeg).unwrap()
+            );
+            assert_eq!(native, original);
             for cap in [0, 29] {
                 for encoding in [
                     ScreenshotEncoding::Png,
@@ -789,7 +923,7 @@ mod tests {
             let (raw_png, out_w, out_h) = frame
                 .encode(max_dim, ScreenshotEncoding::Png)
                 .expect("raw encode");
-            let round_trip = resize_png_if_needed(&full_png, max_dim).expect("png resize");
+            let round_trip = png_reference(&full_png, exp_w, exp_h);
             assert_eq!((out_w, out_h), (exp_w, exp_h), "{w}x{h} max_dim={max_dim}");
             assert_eq!(
                 png_dimensions(&raw_png).unwrap(),
@@ -892,6 +1026,42 @@ mod tests {
             assert_eq!(at(20, 45), [0, 0, 255, 255], "BL blue");
             assert_eq!(at(60, 45), [255, 255, 0, 255], "BR yellow");
         }
+    }
+
+    #[test]
+    fn a_resize_split_over_threads_gives_the_same_bytes() {
+        let mut state = 0x9E37_79B9_u32;
+        let mut noise = |len: usize| -> Vec<u8> {
+            let next = |_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            };
+            (0..len).map(next).collect()
+        };
+        for (from, to) in [
+            ((301, 203), (120, 81)),
+            ((64, 97), (63, 96)),
+            ((17, 13), (9, 7)),
+            ((500, 3), (125, 1)),
+            ((40, 30), (80, 60)),
+        ] {
+            let src = noise((from.0 * from.1 * 4) as usize);
+            let whole = resize_rgba8_lanczos3_on(1, &src, from, to);
+            for workers in [2, 3, 4, 7] {
+                let split = resize_rgba8_lanczos3_on(workers, &src, from, to);
+                assert!(split == whole, "{from:?}->{to:?} on {workers} threads");
+            }
+        }
+
+        // Large enough for the public path to use threads.
+        let (from, to) = ((1100, 1000), (550, 500));
+        let src = noise(1100 * 1000 * 4);
+        assert!(
+            resize_rgba8_lanczos3_fixed(&src, from.0, from.1, to.0, to.1)
+                == resize_rgba8_lanczos3_on(1, &src, from, to)
+        );
     }
 
     #[test]

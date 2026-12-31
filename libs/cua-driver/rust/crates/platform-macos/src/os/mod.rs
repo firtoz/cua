@@ -296,20 +296,45 @@ impl Os for Native {
         background: Some(observe::background),
         ..WindowProbes::NONE
     };
+    fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
+        windows::frontmost().unwrap_or_default()
+    }
+    fn browser_tabs(
+        &self,
+        query: &cua_driver_core::browser::tabs::BrowserQuery<'_>,
+    ) -> Result<cua_driver_core::browser::tabs::BrowserReport, Refusal> {
+        crate::ax::browser_tabs::inspect(query)
+    }
+    fn frontmost_document(&self, pid: u32, window: u64) -> Option<String> {
+        windows::document(pid.try_into().ok()?, window.try_into().ok()?)
+    }
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        crate::windows::describe_window(id.try_into().ok()?)?
+            .pid
+            .try_into()
+            .ok()
+    }
+    fn lock_state(&self) -> cua_driver_core::screen_lock::LockState {
+        crate::session::current_lock_state()
+    }
+    fn admit_capture(&self) -> anyhow::Result<()> {
+        use cua_driver_core::screen_lock::{admit, LockScope};
+        admit(LockScope::Capture, &self.lock_state(), None)
+    }
     fn screen_locked(&self) -> bool {
-        crate::session::screen_locked_fresh()
+        // Route through the cache-first, event-driven `current_lock_state()`
+        // (zero IPC when warm unlocked or a lock/screen-saver signal is active,
+        // bounded single-flight probe on cold miss, fail-closed on `Locked` or
+        // `Unknown`) instead of an unbounded `CGSessionCopyCurrentDictionary`
+        // call on every partial accessibility walk.
+        crate::session::screen_locked_from_state(&self.lock_state())
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.captures)
     }
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
-        if let Some(target) = window {
-            self.verify_window(target)?;
-            Ok(px_frame::resolve_window_px_frame(target.window.0 as u32)?.native_size)
-        } else {
-            let screen = self.display()?;
-            Ok((screen.width as u32, screen.height as u32))
-        }
+    fn window_action_size(&self, target: WindowTarget) -> Result<(u32, u32), Refusal> {
+        self.verify_window(target)?;
+        Ok(px_frame::resolve_window_px_frame(target.window.0 as u32)?.native_size)
     }
     fn image_limits(&self, session: Option<&str>) -> ImageLimits {
         let config = self.state.config.read().unwrap();
@@ -322,8 +347,27 @@ impl Os for Native {
             desktop: max,
         }
     }
-    fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal> {
-        screen::capture_display(cap)
+    fn capture_display(&self, display_id: Option<&str>, cap: u32) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, cap, None)
+    }
+    fn capture_display_filtered(
+        &self,
+        display_id: Option<&str>,
+        cap: u32,
+        filter: &cua_driver_core::CaptureFilter,
+    ) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, cap, (!filter.is_empty()).then_some(filter))
+    }
+    fn capture_isolated_window(
+        &self,
+        window: &observe::Window,
+        request: ShotRequest,
+        recorder: &cua_driver_core::os::ShotRecorder,
+    ) -> ShotRead {
+        // Discard the optional staged display crop. Only this window's
+        // native backing image may satisfy a filtered request.
+        let _ = cua_driver_core::desktop_state::Dispatch::take_display_frame();
+        observe::capture_recording(window, request, recorder)
     }
     fn display(&self) -> Result<Display, Refusal> {
         screen::display()
@@ -385,6 +429,12 @@ impl Os for Native {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         foreground::acquire(front)
     }
+    fn launch_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::apps::defaults::fresh_candidates().into()
+    }
+    fn preferred_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::apps::defaults::candidates()
+    }
     fn applications(&self) -> AppList {
         crate::apps::list_all_apps()
             .into_iter()
@@ -424,5 +474,19 @@ pub(crate) mod testing {
         ToolResult::from(refusal)
             .structured_content
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn native_screen_locked_matches_fail_closed_lock_state_mapping() {
+        use super::{Native, State};
+        use cua_driver_core::os::Os;
+        use std::sync::Arc;
+
+        let native = Native {
+            state: Arc::new(State::new(false, false, None)),
+        };
+        let state = native.lock_state();
+        let locked = native.screen_locked();
+        assert_eq!(locked, crate::session::screen_locked_from_state(&state));
     }
 }

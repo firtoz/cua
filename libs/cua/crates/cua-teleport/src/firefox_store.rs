@@ -163,6 +163,8 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && let Some(hex) = s.get(i + 1..i + 3)
+            // `from_str_radix` alone takes a sign: `%+f` is no escape.
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
             && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
@@ -232,15 +234,24 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
                 return Ok(None);
             }
             let micros = |us: i64| (us > 0).then(|| us.saturating_add(CHROME_EPOCH_OFFSET_MICROS));
+            // A site may send any bytes: a changed name is another cookie, so
+            // that one stays behind and the others travel.
+            let (Ok(name), Ok(path)) = (
+                crate::browser_cookies::text_or_lossy(r, 0)?,
+                crate::browser_cookies::text_or_lossy(r, 3)?,
+            ) else {
+                tracing::warn!("a cookie whose name or path is not valid text was left out");
+                return Ok(None);
+            };
             Ok(Some(CookieItem {
                 host_key: r.get(2)?,
-                name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                name,
                 value: r
                     .get_ref(1)?
                     .as_bytes_or_null()?
                     .unwrap_or_default()
                     .to_vec(),
-                path: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                path,
                 // 0 is a session cookie.
                 expires_utc: if expiry > 0 {
                     expiry
@@ -728,6 +739,23 @@ mod tests {
         assert_eq!(read_cookies(p.path()).unwrap()[0].value, b"caf\xe9");
     }
 
+    #[test]
+    fn a_cookie_name_that_is_not_utf8_does_not_fail_the_read() {
+        let p = tempfile::tempdir().unwrap();
+        let rows = ["sid", "odd"].map(|n| ("a.test", n, "v", "/", 0, ""));
+        write_cookies(p.path(), &rows);
+        rusqlite::Connection::open(p.path().join("cookies.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE moz_cookies SET name = CAST(X'636166e9' AS TEXT) WHERE name = 'odd'",
+                [],
+            )
+            .unwrap();
+        let got = read_cookies(p.path()).unwrap();
+        let names: Vec<_> = got.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["sid"]);
+    }
+
     /// Firefox keeps a value as UTF-16 when it is not valid text, as the ones
     /// sites pack binary data into are.
     #[test]
@@ -819,6 +847,7 @@ mod tests {
         assert_eq!(percent_decode("%a\u{e9}%28"), "%a\u{e9}(");
         assert_eq!(percent_decode("%28"), "(");
         assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("%+f"), "%+f");
         let p = tempfile::tempdir().unwrap();
         write_cookies(p.path(), &[("a.test", "sid", "v", "/", i64::MAX, "")]);
         assert_eq!(read_cookies(p.path()).unwrap()[0].expires_utc, i64::MAX);

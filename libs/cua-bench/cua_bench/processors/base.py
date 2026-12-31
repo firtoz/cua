@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,6 +128,30 @@ class BaseProcessor(ABC):
             pairs = pairs[: self.args.max_samples]
 
         return pairs
+
+    @staticmethod
+    def _bbox_of(tag: Any) -> Dict[str, float] | None:
+        """The box in a tag's ``data-bbox-*``; None unless it is four finite numbers."""
+        try:
+            box = {
+                side: float(tag.get(f"data-bbox-{side}")) for side in ("x", "y", "width", "height")
+            }
+        except (TypeError, ValueError):
+            return None
+        return box if all(map(math.isfinite, box.values())) else None
+
+    @staticmethod
+    def _image_reference(path: Path) -> Any:
+        """The image file at ``path`` as a dataset cell that holds no open file.
+
+        ``datasets`` and :meth:`save_jsonl` read a cell's image by its
+        ``filename``, so a run of any size needs neither an open file nor
+        decoded pixels per screenshot.
+        """
+        from PIL import Image
+
+        with Image.open(path) as image:
+            return image
 
     def save_jsonl(self, rows: List[Dict[str, Any]], save_dir: Path, dataset_name: str) -> Path:
         """Save dataset rows as JSONL file. Images are written as their file paths.

@@ -763,7 +763,9 @@ pub struct AccessRequest {
     pub selectors: Vec<Selector>,
     /// Where (Space names).
     pub targets: Vec<String>,
-    /// Actions (default: teleport).
+    /// Actions (default: teleport). `login` stands alone: such a request
+    /// selects saved logins ([`Selector::Login`] or [`Selector::Item`]) and
+    /// carries no other action.
     #[serde(default)]
     pub actions: Vec<Action>,
     /// Requested lifetime (default 15 minutes).
@@ -849,6 +851,29 @@ fn validate_request_names(req: &AccessRequest) -> Result<()> {
         return Err(Error::Invalid("request too large".into()));
     }
     Ok(())
+}
+
+/// Keeps a sign-in request to signing in. Every consent surface describes a
+/// request with the `login` action as "sign in to <site>", so an approval must
+/// never cover a delivery or an import as well: those are asked for on their
+/// own.
+fn validate_request_purpose(req: &AccessRequest) -> Result<()> {
+    if !req.actions.contains(&Action::Login) {
+        return Ok(());
+    }
+    let only_login = req.actions.iter().all(|a| *a == Action::Login);
+    let only_saved = req
+        .selectors
+        .iter()
+        .all(|s| matches!(s, Selector::Login { .. } | Selector::Item { .. }));
+    if only_login && only_saved {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "ask to sign in separately: a sign-in request names saved logins and no other action"
+                .into(),
+        ))
+    }
 }
 
 /// A pending request, as the consent UI sees it.
@@ -1428,6 +1453,34 @@ struct State {
     /// Copies that arrived in a Space after the vault was locked and could
     /// not be wiped again: recorded at the next unlock.
     unrecorded: Vec<Delivery>,
+    /// Teleports between their authorization and the record of what arrived.
+    /// One that ends, or whose caller gives up, drops out by itself.
+    in_flight: Vec<std::sync::Weak<InFlight>>,
+}
+
+/// A teleport on its way: no delivery is recorded yet, so a wipe cannot find
+/// its copies. What takes them back is noted here, and the teleport wipes them
+/// itself once they arrive.
+struct InFlight {
+    items: BTreeSet<String>,
+    withdrawn: std::sync::OnceLock<Withdrawal>,
+}
+
+/// Why a teleport on its way must not stay in the Space.
+enum Withdrawal {
+    /// The kill switch was turned on (it may be off again by now).
+    Disabled,
+    /// This item was deleted.
+    Deleted(String),
+}
+
+impl Withdrawal {
+    fn error(&self) -> Error {
+        match self {
+            Self::Disabled => Error::Disabled,
+            Self::Deleted(id) => Error::NotFound(format!("item {id}")),
+        }
+    }
 }
 
 /// The broker.
@@ -2092,7 +2145,12 @@ impl Broker {
             Ok(())
         })?;
         if disabled {
-            st.pending.clear();
+            for (id, p) in std::mem::take(&mut st.pending) {
+                let reason = Error::Disabled.to_string();
+                st.decide(&id, &p.view.caller_fp, Decision::Denied { reason });
+            }
+            self.decided.notify_waiters();
+            st.withdraw_in_flight(|_| Some(Withdrawal::Disabled));
         }
         Self::audit(
             &mut st,
@@ -2564,11 +2622,12 @@ impl Broker {
         let what = if spec.sites.is_empty() {
             "every saved password".to_string()
         } else {
-            format!("the saved passwords for {}", spec.sites.join(", "))
+            let sites: Vec<String> = spec.sites.iter().map(|s| display_site(s)).collect();
+            format!("the saved passwords for {}", sites.join(", "))
         };
         self.confirm(format!(
             "Import {what} from {} into the Cua Keyvault ({})",
-            spec.app,
+            display_safe(&spec.app),
             caller.display()
         ))
         .await?;
@@ -2755,11 +2814,36 @@ impl Broker {
                 return Err(Error::NotFound(format!("item {missing}")));
             }
         }
-        let wiped = self
+        let mut wiped = self
             .wipe_where(caller, |d| d.items.iter().any(|i| ids.contains(i)))
             .await?;
         let mut st = self.state.lock().await;
-        let removed = Self::vault_mut(&mut st)?.delete_items(&ids)?;
+        let v = Self::vault_mut(&mut st)?;
+        // An error may come after the items left the index.
+        let removed = v.delete_items(&ids);
+        let meta = v.meta()?;
+        let gone: BTreeSet<&String> = ids
+            .iter()
+            .filter(|i| !meta.items.contains_key(*i))
+            .collect();
+        // Recorded while the copies above were being wiped.
+        let arrived_since = meta
+            .deliveries
+            .iter()
+            .any(|d| !d.wiped && d.items.iter().any(|i| gone.contains(i)));
+        st.withdraw_in_flight(|f| {
+            let deleted = f.items.iter().find(|i| gone.contains(i))?;
+            Some(Withdrawal::Deleted(deleted.clone()))
+        });
+        if arrived_since {
+            drop(st);
+            wiped.extend(
+                self.wipe_where(caller, |d| d.items.iter().any(|i| gone.contains(i)))
+                    .await?,
+            );
+            st = self.state.lock().await;
+        }
+        let removed = removed?;
         let mut e = ev("item.delete", caller, "ok");
         if let [only] = removed.as_slice() {
             e.item = Some(only.id.clone());
@@ -2995,6 +3079,7 @@ impl Broker {
         if req.actions.is_empty() {
             req.actions = vec![Action::Teleport];
         }
+        validate_request_purpose(&req)?;
         let fp = caller.fingerprint();
         let budget = budget_key(caller);
         let now = crate::now_ms();
@@ -4141,6 +4226,13 @@ impl Broker {
             self.confirm(reason).await?;
             self.still(caller, &target, "teleport.deny").await?;
         }
+        let flight = Arc::new(InFlight {
+            items: shipments
+                .iter()
+                .flat_map(|s| s.revs.keys().cloned())
+                .collect(),
+            withdrawn: std::sync::OnceLock::new(),
+        });
         // Record the authorization before anything leaves the vault, and
         // refuse when the log cannot take it (grants, rules and interactive
         // alike), so no delivery is ever missing from the audit log.
@@ -4182,6 +4274,10 @@ impl Broker {
                 e.detail.push_str(" RELAY COULD READ IT (accepted)");
             }
             Self::audit_required(&mut st, e)?;
+            // Under the same lock as the check above: from here on, whoever
+            // withdraws an item finds this teleport.
+            st.in_flight.retain(|f| f.strong_count() > 0);
+            st.in_flight.push(Arc::downgrade(&flight));
         }
         // Phase 2 (unlocked): supersede, deliver.
         let mut outcome = TeleportOutcome {
@@ -4192,6 +4288,9 @@ impl Broker {
         let mut delivered: Vec<(Shipment, DeliveryOutcome)> = Vec::new();
         let mut failed = None;
         for mut s in shipments {
+            if flight.withdrawn.get().is_some() {
+                break;
+            }
             for d in &s.superseded {
                 // Best effort: a failed wipe of the superseded import still
                 // leaves its own TTL to clean up.
@@ -4272,6 +4371,7 @@ impl Broker {
             return Err(Error::Locked);
         }
         let disabled_now = Self::settings(&st).map(|s| s.disabled).unwrap_or(true);
+        let imports: BTreeSet<String> = arrived.iter().map(|d| d.import_id.clone()).collect();
         let v = Self::vault_mut(&mut st)?;
         let recorded = v.record_delivery(events, |m| {
             for (s, _) in &delivered {
@@ -4289,6 +4389,13 @@ impl Broker {
                 .wipe_where(caller, |d| d.target_id.as_deref() == Some(&target.id))
                 .await;
             return Err(Error::Disabled);
+        }
+        if let Some(why) = flight.withdrawn.get() {
+            self.wipe_where(caller, |d| {
+                d.target_id.as_deref() == Some(&target.id) && imports.contains(&d.import_id)
+            })
+            .await?;
+            return Err(why.error());
         }
         recorded?;
         match failed {
@@ -4954,6 +5061,17 @@ impl State {
                 until_ms,
             },
         );
+    }
+
+    /// Has each teleport on its way take its copies back when `why` gives a
+    /// reason to.
+    fn withdraw_in_flight(&self, why: impl Fn(&InFlight) -> Option<Withdrawal>) {
+        for flight in self.in_flight.iter().filter_map(std::sync::Weak::upgrade) {
+            if let Some(why) = why(&flight) {
+                // The first reason stands.
+                let _ = flight.withdrawn.set(why);
+            }
+        }
     }
 
     fn remember(&mut self, caller: &CallerIdentity) {

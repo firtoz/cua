@@ -19,7 +19,11 @@ use clap::{Args, Subcommand};
 use cua_sdk::{Cua, CuaError, SandboxCreateOptions};
 use cua_spaces::registry::Registry;
 use serde::{Deserialize, Serialize};
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{
+    io::{IsTerminal, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 /// Legacy provider words accepted by `cua do switch <provider> <name>`.
 const LEGACY_PROVIDERS: &[&str] = &[
@@ -478,9 +482,7 @@ impl State {
     }
 
     fn save(&self) -> Result<(), CuaError> {
-        let p = state_path();
-        util::ensure_parent(&p)?;
-        std::fs::write(&p, serde_json::to_vec_pretty(self)?).map_err(internal)
+        util::write_private(&state_path(), &serde_json::to_vec_pretty(self)?)
     }
 
     fn reset_zoom(&mut self) {
@@ -525,9 +527,7 @@ fn ok(out: &mut dyn Write, msg: impl AsRef<str>) {
 
 /// `cua do-host-consent`: records consent and switches to the host.
 pub async fn host_consent(cua: &Arc<Cua>, out: &mut dyn Write) -> Result<i32, CuaError> {
-    let p = consent_path();
-    util::ensure_parent(&p)?;
-    std::fs::write(&p, "consented").map_err(internal)?;
+    util::write_private(&consent_path(), b"consented")?;
     let mut r = Run {
         cua,
         state: State::load(),
@@ -589,7 +589,7 @@ pub async fn run(cua: &Arc<Cua>, args: DoArgs, out: &mut dyn Write) -> Result<i3
                 Ok(None) => Ok(0),
                 Err(Exit(code, msg)) => {
                     if !msg.is_empty() {
-                        eprintln!("❌ {msg}");
+                        crate::errln!("❌ {msg}");
                         if r.state.provider.is_some() {
                             util::line(out, r.state.context());
                         }
@@ -602,7 +602,7 @@ pub async fn run(cua: &Arc<Cua>, args: DoArgs, out: &mut dyn Write) -> Result<i3
 }
 
 fn fail(msg: &str) -> Result<i32, CuaError> {
-    eprintln!("❌ {}", crate::util::hint(msg));
+    crate::errln!("❌ {}", crate::util::hint(msg));
     Ok(1)
 }
 
@@ -628,7 +628,7 @@ impl Run<'_> {
         let (provider, sandbox) = match target.to_ascii_lowercase().as_str() {
             "host" => {
                 if !consent_path().exists() {
-                    eprintln!(
+                    crate::errln!(
                         "{}",
                         crate::util::hint(
                             "❌ Warning: you are about to allow an AI to control your host PC directly.\n   This grants full keyboard, mouse, and screen access to your local desktop.\n   To continue, please run: cua do-host-consent"
@@ -695,26 +695,31 @@ impl Run<'_> {
         token: Option<String>,
     ) -> Result<(), CuaError> {
         let sbx = self.cua.sandboxes();
-        match sbx.get(name.to_string()).await {
+        // Tokens that can't be read can't be changed: said before the old
+        // registration is gone.
+        crate::sandbox::read_tokens()?;
+        let old = match sbx.get(name.to_string()).await {
             Ok(i) if i.location == "direct" => {
                 sbx.delete(name.to_string()).await?;
+                Some(i)
             }
             Ok(_) => {
                 return Err(CuaError::InvalidArgument(format!(
                     "a non-direct sandbox named {name} already exists"
                 )));
             }
-            Err(CuaError::NotFound(_)) => {}
+            Err(CuaError::NotFound(_)) => None,
             Err(e) => return Err(e),
-        }
+        };
         let saved = token.clone();
-        sbx.create(SandboxCreateOptions {
-            name: Some(name.to_string()),
-            token,
-            ..SandboxCreateOptions::new(format!("direct:{url}"), "")
-        })
-        .await?;
-        crate::sandbox::save_env_token(name, saved.as_deref())
+        let sb = sbx
+            .create(SandboxCreateOptions {
+                name: Some(name.to_string()),
+                token,
+                ..SandboxCreateOptions::new(format!("direct:{url}"), "")
+            })
+            .await?;
+        crate::sandbox::replace_direct_token(old.as_ref(), &sb.info(), saved.as_deref())
     }
 
     async fn ls(&self, provider: Option<String>, out: &mut dyn Write) -> Result<i32, CuaError> {
@@ -932,19 +937,13 @@ impl Run<'_> {
             }
             DoAction::Screenshot { save } => {
                 let s = boxed(|| self.shot(&c, true)).await?;
-                // Without --save: a bounded ~/.cua/screenshots (the newest
-                // 20 are kept), not the temp directory.
                 let path = match save {
-                    Some(p) => p,
-                    None => cua_disk::scratch::new_file(
-                        &cua_disk::Layout::default(),
-                        "cua_screenshot_",
-                        &util::timestamp("%Y%m%d_%H%M%S"),
-                        "png",
-                    )
-                    .map_err(internal)?,
+                    Some(p) => {
+                        std::fs::write(&p, &s.png).map_err(internal)?;
+                        p
+                    }
+                    None => keep_shot("cua_screenshot_", &s.png)?,
                 };
-                std::fs::write(&path, &s.png).map_err(internal)?;
                 boxed(|| self.record(None, "screenshot", json!({}), Some(s.png))).await;
                 format!("screenshot saved to {}", path.display())
             }
@@ -953,14 +952,7 @@ impl Run<'_> {
                 model,
             } => {
                 let s = boxed(|| self.shot(&c, true)).await?;
-                let path = cua_disk::scratch::new_file(
-                    &cua_disk::Layout::default(),
-                    "cua_snapshot_",
-                    &util::timestamp("%Y%m%d_%H%M%S"),
-                    "png",
-                )
-                .map_err(internal)?;
-                std::fs::write(&path, &s.png).map_err(internal)?;
+                let path = keep_shot("cua_snapshot_", &s.png)?;
                 let instructions = instructions.join(" ");
                 let text = boxed(|| snapshot_summary(&s.png, &instructions, model))
                     .await
@@ -1086,7 +1078,10 @@ impl Run<'_> {
                 if stdout.is_empty() {
                     "done".into()
                 } else {
-                    stdout
+                    // The command's own output, colours and all.
+                    util::write_log(out, format!("✅ {stdout}\n").as_bytes());
+                    util::line(out, self.state.context());
+                    return Ok(None);
                 }
             }
             DoAction::Open { path } => {
@@ -1116,7 +1111,12 @@ impl Run<'_> {
             }
             DoAction::Clipboard(ClipboardAction::Get) => {
                 let t = boxed(|| c.clipboard()).await?.unwrap_or_default();
-                util::line(out, t);
+                // Whole for a pipe or a file; a terminal is not driven by it.
+                if std::io::stdout().is_terminal() {
+                    util::line(out, t);
+                } else {
+                    let _ = writeln!(out, "{t}");
+                }
                 return Ok(None);
             }
             DoAction::Clipboard(ClipboardAction::Set { text }) => {
@@ -1232,6 +1232,20 @@ fn unreachable_hint(name: &str) -> String {
     )
 }
 
+/// Saves a screenshot nobody named a file for in a bounded
+/// `~/.cua/screenshots` (the newest 20 are kept), readable by the owner only.
+fn keep_shot(prefix: &str, png: &[u8]) -> Result<PathBuf, CuaError> {
+    let path = cua_disk::scratch::new_file(
+        &cua_disk::Layout::default(),
+        prefix,
+        &util::timestamp("%Y%m%d_%H%M%S"),
+        "png",
+    )
+    .map_err(internal)?;
+    util::write_private(&path, png)?;
+    Ok(path)
+}
+
 fn direct_name(url: &str) -> String {
     let host = url
         .split("://")
@@ -1288,7 +1302,7 @@ async fn snapshot_summary(
             ],
         }],
     });
-    let r = util::http()
+    let r = util::model_http()
         .post(format!("{}/v1/messages", base.trim_end_matches('/')))
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
@@ -1297,7 +1311,7 @@ async fn snapshot_summary(
         .await
         .map_err(util::http_err)?;
     let status = r.status().as_u16();
-    let v: serde_json::Value = r.json().await.map_err(util::http_err)?;
+    let v: serde_json::Value = util::read_json(r).await?;
     if status != 200 {
         return Err(CuaError::Http(format!(
             "AI analysis failed (HTTP {status}): {}",
@@ -1314,11 +1328,7 @@ async fn snapshot_summary(
         .unwrap_or_default()
         .trim()
         .to_string();
-    let json_part = raw
-        .find('{')
-        .and_then(|a| raw.rfind('}').map(|b| &raw[a..=b]))
-        .unwrap_or(&raw);
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_part) else {
+    let Some(parsed) = util::json_object_in(&raw) else {
         return Ok(raw);
     };
     let mut s = parsed["summary"].as_str().unwrap_or_default().to_string();
@@ -1341,6 +1351,77 @@ async fn snapshot_summary(
 mod tests {
     use super::*;
     use cua_home::channel::CuaChannel;
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_screenshots_and_state_are_the_owners_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = util::test_env::isolated();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let shot = keep_shot("cua_screenshot_", b"png").unwrap();
+        assert!(shot.starts_with(util::cua_home()), "{}", shot.display());
+        assert_eq!(std::fs::read(&shot).unwrap(), b"png");
+        assert_eq!(mode(&shot), 0o600);
+        State::default().save().unwrap();
+        assert_eq!(mode(&state_path()), 0o600);
+    }
+
+    /// Serves `app` on a port of this machine and points the summary at it.
+    async fn serve_model(app: axum::Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        // SAFETY: the caller holds `test_env`'s lock.
+        unsafe {
+            std::env::set_var("ANTHROPIC_API_KEY", "test-key");
+            std::env::set_var("ANTHROPIC_BASE_URL", &url);
+        }
+        url
+    }
+
+    /// A model endpoint that redirects gets no second request out of the
+    /// client: the key and the screenshot never reach another host.
+    #[test]
+    fn a_redirect_never_carries_the_snapshot_key() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let _env = util::test_env::isolated();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = calls.clone();
+            let other = serve_model(Router::new().fallback(move || async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "{}"
+            }))
+            .await;
+            serve_model(Router::new().route(
+                "/v1/messages",
+                post(
+                    move || async move { (StatusCode::TEMPORARY_REDIRECT, [("location", other)]) },
+                ),
+            ))
+            .await;
+            snapshot_summary(b"png", "", None).await.unwrap_err();
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        });
+    }
+
+    /// Braces in the wrong order are an answer without JSON, shown as it is.
+    #[test]
+    fn a_model_answer_with_stray_braces_is_shown_as_it_is() {
+        let _env = util::test_env::isolated();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            serve_model(axum::Router::new().fallback(|| async {
+                axum::Json(serde_json::json!({
+                    "content": [{"type": "text", "text": "} sorry {"}],
+                }))
+            }))
+            .await;
+            let text = snapshot_summary(b"png", "", None).await.unwrap();
+            assert_eq!(text, "} sorry {");
+        });
+    }
 
     /// `cua do switch host` reaches this machine's spacesd on the channel's
     /// port: `cua-local`'s is not Stable's 3211.

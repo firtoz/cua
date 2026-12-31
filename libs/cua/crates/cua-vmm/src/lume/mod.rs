@@ -2362,6 +2362,28 @@ impl LumeRuntime {
                 }
             }
         }
+        // One at a time across processes too (the app's daemon and the CLI).
+        // Whoever waited finds the base the other one built.
+        let work = host::cua_home().join("vmm").join("lume").join("derive");
+        let building_here = derive::lock(&work).await?;
+        // (An error here is the pull that just failed; the clone at the end
+        // refuses a name that is taken.)
+        if matches!(self.client.get(base_name).await, Ok(Some(vm)) if vm.status == "stopped") {
+            OwnedVms::default().touch(base_name);
+            return Ok(info());
+        }
+        // Built under a temporary name and cloned into place only once it is
+        // complete, so no Space is ever a clone of a half-built base. One that
+        // a cut off build left goes first (it may hold the disk needed below).
+        let building = format!("{base_name}-new");
+        if self.client.get(&building).await?.is_some() {
+            self.verify_owned_vm(&building).map_err(|e| match e {
+                VmmError::NotFound(name) => VmmError::AlreadyExists(name),
+                e => e,
+            })?;
+            let _ = self.client.stop_for_delete(&building).await;
+            delete_and_forget(&self.client, &building).await?;
+        }
         // The full image the build starts from: a base the SDK already holds
         // for this macOS version (no second download), else the image itself.
         let version = parent
@@ -2421,25 +2443,31 @@ impl LumeRuntime {
                 .detail("Building the macOS Space with developer tools (first time only)"),
         );
         // Recorded before the build, as for a pull: a build cut off still
-        // leaves a VM the cache GC may remove; a failed one's record goes.
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
-        let work = host::cua_home().join("vmm").join("lume").join("derive");
-        let built = derive::Derive {
-            lume: &lume,
-            storage: &self.vm_dir(),
-            base_vm: &parent_base,
-            name: base_name,
-            work: &work,
-        }
-        .run()
-        .await;
-        if let Err(e) = built {
-            if !matches!(self.client.get(base_name).await, Ok(Some(_))) {
-                owned.forget(base_name);
+        // leaves a VM the cache GC may remove.
+        owned.mark(&building, OwnedKind::Base, Some(reference));
+        let made = async {
+            derive::Derive {
+                lume: &lume,
+                storage: &self.vm_dir(),
+                base_vm: &parent_base,
+                name: &building,
+                work: &work,
+                lock: &building_here,
             }
-            return Err(e);
+            .run()
+            .await?;
+            self.clone_recorded(&building, base_name, false, OwnedKind::Base, reference)
+                .await
         }
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
+        .await;
+        if matches!(self.client.get(&building).await, Ok(Some(_))) {
+            let _ = self.client.stop_for_delete(&building).await;
+        }
+        // Still recorded when it fails: the next build deletes it.
+        if let Err(e) = delete_and_forget(&self.client, &building).await {
+            tracing::warn!(vm = %building, error = %e, "could not delete the VM the base was built in");
+        }
+        made?;
         owned.touch(&parent_base);
         Ok(info())
     }
@@ -4100,7 +4128,7 @@ impl Runtime for LumeRuntime {
         let hand_over = {
             let (from, to) = (member.to_string(), new_name.to_string());
             let (root, create_id) = (self.cfg.root.clone(), identity.create_id.clone());
-            move || -> std::io::Result<()> {
+            move || -> Result<()> {
                 let owned = OwnedVms::default();
                 let source = owned.get(&from).and_then(|r| r.source);
                 owned.forget(&from);
@@ -4112,7 +4140,10 @@ impl Runtime for LumeRuntime {
                 );
                 let dir = root.join(&from);
                 if dir.exists() {
-                    std::fs::rename(dir, root.join(&to))?;
+                    let moved = root.join(&to);
+                    crate::tree::rename(&tree_key(&from), &tree_key(&to), &moved, || {
+                        Ok(std::fs::rename(&dir, &moved)?)
+                    })?;
                 }
                 Ok(())
             }
@@ -5462,6 +5493,28 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, VmmError::Unsupported { .. }), "{err}");
+    }
+
+    /// A claimed member keeps the tree address it runs with.
+    #[tokio::test]
+    async fn a_claim_keeps_the_members_tree_address() {
+        own("tree-pool-1");
+        crate::tree::force_enabled_in_this_test();
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("tree-pool-1");
+        std::fs::create_dir_all(&member).unwrap();
+        let had = crate::tree::join(&tree_key("tree-pool-1"), None, &member, true).unwrap();
+        let (url, _) = fake_lume_vms(
+            vec![mac_vm("tree-pool-1", "running", false, "aa:00:00:00:00:01")],
+            &[],
+        )
+        .await;
+        // The fake never shows the new name: the lookup after the move fails.
+        let who = ClaimIdentity::default();
+        let _ = Runtime::claim(&rt_at(url, dir.path()), "tree-pool-1", "tree-mac", &who).await;
+        let next = crate::tree::assign(&tree_key("tree-mac-next"), None).unwrap();
+        assert_ne!(next, had.addr);
+        assert_eq!(crate::tree::address_by_name("tree-mac"), Some(had.addr));
     }
 
     #[test]

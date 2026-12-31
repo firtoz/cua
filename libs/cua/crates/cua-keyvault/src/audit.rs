@@ -241,6 +241,7 @@ impl AuditLog {
         key: Option<&SecretKey>,
         ts_ms: u64,
     ) -> AuditEntry {
+        clip(&mut event.actor);
         clip(&mut event.detail);
         let seq = head.seq + 1;
         let prev = head.hash.clone();
@@ -327,6 +328,24 @@ impl AuditLog {
         verify_file(&self.path, key, anchor)
     }
 
+    /// `None` when the log still holds everything up to `anchor`; otherwise
+    /// its last intact entry. Later entries are not looked at.
+    pub(crate) fn lost_before(&self, key: &SecretKey, anchor: &Head) -> Result<Option<u64>> {
+        let mut held = anchor.seq == 0;
+        let verified = verify_entries(&self.path, Some(key), None, |entry| {
+            held |= entry.head() == *anchor;
+        });
+        match verified {
+            Ok(_) if held => Ok(None),
+            Ok(v) => Ok(Some(v.head.seq.min(anchor.seq.saturating_sub(1)))),
+            // Deleted since it was opened.
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok((!held).then_some(0))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     // The only records allowed after the exact sealed prefix are locked
     // events. They remain unauthenticated and cannot count as deliveries.
     pub(crate) fn delivery_prefix(
@@ -408,12 +427,13 @@ impl AuditLog {
     }
 }
 
-/// Cuts `detail` to [`MAX_DETAIL_BYTES`], marking the cut.
-fn clip(detail: &mut String) {
+/// Cuts `text` (partly chosen by the caller) to [`MAX_DETAIL_BYTES`], marking
+/// the cut.
+fn clip(text: &mut String) {
     const CUT: &str = " [cut]";
-    if detail.len() > MAX_DETAIL_BYTES {
-        detail.truncate(detail.floor_char_boundary(MAX_DETAIL_BYTES - CUT.len()));
-        detail.push_str(CUT);
+    if text.len() > MAX_DETAIL_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_DETAIL_BYTES - CUT.len()));
+        text.push_str(CUT);
     }
 }
 
@@ -658,6 +678,21 @@ mod tests {
             let mode = std::fs::metadata(log.path()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    /// A caller picks its own path and signing identifier, so a long one must
+    /// not keep what it did out of the log.
+    #[test]
+    fn an_over_long_actor_is_cut_and_still_logged() {
+        let key = SecretKey::generate().unwrap();
+        let (_d, mut log) = log_with(1, &key);
+        let mut event = ev("denied");
+        event.actor = "\u{e9}".repeat(MAX_LINE_BYTES);
+        log.append(event, Some(&key)).unwrap();
+        let v = log.verify(Some(&key), Some(log.head())).unwrap();
+        assert!(v.ok(), "{v:?}");
+        assert_eq!(v.entries, 2);
+        assert!(log.tail(1).unwrap()[0].event.actor.ends_with(" [cut]"));
     }
 
     #[test]

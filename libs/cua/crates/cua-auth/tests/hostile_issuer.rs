@@ -123,6 +123,78 @@ async fn a_redirect_never_carries_the_refresh_token_elsewhere() {
     assert_eq!(store(d.path()).load().unwrap(), Some(old));
 }
 
+/// A 401 is about the client (`invalid_client`) or from something in front of
+/// the provider. Neither says that the refresh token is dead.
+#[tokio::test]
+async fn a_401_that_does_not_refuse_the_grant_keeps_the_session() {
+    for (body, kept) in [
+        (json!({"error": "invalid_client"}).to_string(), true),
+        ("<html>Log in to the network</html>".into(), true),
+        (json!({"error": "invalid_grant"}).to_string(), false),
+    ] {
+        let answer = body.clone();
+        let url = serve(move |base, path, _| match path {
+            "/token" => (401, String::new(), answer.clone()),
+            _ => ok(endpoints(base)),
+        });
+        let d = tempfile::tempdir().unwrap();
+        let old = creds("a", -5);
+        store(d.path()).save(&old).unwrap();
+        let r = session(&url, d.path()).access_token(false).await;
+        assert_eq!(matches!(r, Err(Error::Http(_))), kept, "{body}: {r:?}");
+        assert_eq!(store(d.path()).load().unwrap(), kept.then_some(old));
+    }
+}
+
+const PROXIED_ISSUER: &str = "CUA_AUTH_TEST_PROXIED_ISSUER";
+
+/// An `http` issuer on this computer is allowed because nothing sent to it
+/// leaves the computer, so a proxy from the environment is not used for it:
+/// it would get the tokens in the clear.
+#[tokio::test]
+async fn a_proxy_never_gets_the_tokens_for_an_issuer_on_this_computer() {
+    if let Ok(url) = std::env::var(PROXIED_ISSUER) {
+        // The child, which has the proxy in its environment.
+        let d = tempfile::tempdir().unwrap();
+        store(d.path()).save(&creds("secret", -5)).unwrap();
+        let refreshed = session(&url, d.path()).access_token(false).await;
+        assert_eq!(refreshed.as_deref(), Ok("at-new"));
+        let login = cua_auth::begin_login(&Oidc::new(&url, "cua-cli"), Flow::Browser).await;
+        assert!(login.is_ok(), "{:?}", login.err());
+        return;
+    }
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let seen = got.clone();
+    let proxy = serve(move |_, path, body| {
+        seen.lock().unwrap().push(format!("{path} {body}"));
+        (502, String::new(), String::new())
+    });
+    let url = serve(|base, path, _| match path {
+        "/token" => ok(json!({"access_token": "at-new", "expires_in": 900})),
+        _ => ok(endpoints(base)),
+    });
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "a_proxy_never_gets_the_tokens_for_an_issuer_on_this_computer",
+        ])
+        .env(PROXIED_ISSUER, &url);
+    for name in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+        child.env(name, &proxy);
+    }
+    for name in ["no_proxy", "NO_PROXY", "REQUEST_METHOD"] {
+        child.env_remove(name);
+    }
+    let out = child.output().unwrap();
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
 /// The shared clients other crates send credentials with: a redirect is the
 /// answer, and nothing is sent to where it points.
 #[tokio::test]
@@ -231,6 +303,59 @@ async fn a_device_sign_in_ends_when_its_code_expires() {
         .unwrap();
     let e = soon(p.complete()).await.unwrap_err();
     assert!(matches!(e, Error::Timeout(_)), "{e}");
+}
+
+/// A device sign-in whose first poll gets `first`, and the tokens after it.
+async fn device_sign_in_after(first: Answer) -> cua_auth::Result<Credentials> {
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    let url = serve(move |base, path, _| match path {
+        "/device" => ok(json!({"device_code": "dc", "user_code": "A",
+            "verification_uri": "https://login.test/", "expires_in": 60, "interval": 1})),
+        "/token" if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => first.clone(),
+        "/token" => ok(json!({"access_token": "at", "refresh_token": "rt", "expires_in": 3600})),
+        _ => ok(endpoints(base)),
+    });
+    let d = tempfile::tempdir().unwrap();
+    let p = session(&url, d.path())
+        .begin_login(Flow::Device)
+        .await
+        .unwrap();
+    // Longer than `soon`: a throttled poll waits five seconds more.
+    tokio::time::timeout(Duration::from_secs(30), p.complete())
+        .await
+        .expect("still waiting")
+}
+
+#[tokio::test]
+async fn a_throttled_device_sign_in_goes_on() {
+    let page = || "<html>slow down</html>".to_string();
+    let (throttled, timed_out) = tokio::join!(
+        device_sign_in_after((429, String::new(), page())),
+        device_sign_in_after((408, String::new(), page())),
+    );
+    assert_eq!(throttled.unwrap().access_token, "at");
+    assert_eq!(timed_out.unwrap().access_token, "at");
+}
+
+/// A Wi-Fi sign-in page answers in the provider's place.
+#[tokio::test]
+async fn a_device_sign_in_goes_on_after_a_captive_portal() {
+    let page = || "<html>accept the terms</html>".to_string();
+    let to = "location: https://portal.test/\r\n".to_string();
+    let (page, redirect) = tokio::join!(
+        device_sign_in_after((200, String::new(), page())),
+        device_sign_in_after((302, to, page())),
+    );
+    assert_eq!(page.unwrap().access_token, "at");
+    assert_eq!(redirect.unwrap().access_token, "at");
+}
+
+#[tokio::test]
+async fn a_device_sign_in_goes_on_after_an_answer_cut_short() {
+    // The server closes the connection before the last chunk.
+    let headers = "transfer-encoding: chunked\r\nx-".to_string();
+    let c = device_sign_in_after((400, headers, "5\r\n{\"err".into())).await;
+    assert_eq!(c.unwrap().access_token, "at");
 }
 
 /// The browser attempt's redirect, as the provider would send it.

@@ -3,25 +3,11 @@
 
 //! Screenshot encoding, file export and wire-format options.
 
-use super::{
-    capped_dimensions, ensure_rgba_len, needs_resize, resize_rgba8, resized_dimensions, RgbaFrame,
-};
+use super::{ensure_rgba_len, png_bands, PixelFormat, RgbaFrame};
 use anyhow::{anyhow, bail, Result};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat};
-
-// ── PNG → JPEG ────────────────────────────────────────────────────────────
-
-/// Convert raw PNG bytes to JPEG at the given quality (1-95).
-///
-/// Strips alpha (RGBA → RGB) since JPEG doesn't carry alpha. Quality is
-/// clamped to the encoder's accepted range by the underlying `image`
-/// crate.
-pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
-    let (jpeg, ..) =
-        RgbaFrame::from_png(png_bytes)?.encode(0, ScreenshotEncoding::Jpeg { quality })?;
-    Ok(jpeg)
-}
+use image::{ColorType, ImageBuffer, ImageEncoder};
+mod jpeg_bands;
 
 // ── Screenshot encoding ───────────────────────────────────────────────────
 
@@ -38,6 +24,16 @@ pub enum ScreenshotEncoding {
     Png,
     /// Baseline JPEG at `quality` (1 to [`MAX_JPEG_QUALITY`]); alpha is dropped.
     Jpeg { quality: u8 },
+}
+
+/// A binary attachment at a transport boundary. The dimensions are those
+/// of the encoded frame, before any further mapping into input coordinates.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EncodedScreenshot {
+    pub encoding: ScreenshotEncoding,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl ScreenshotEncoding {
@@ -94,15 +90,40 @@ impl ScreenshotEncoding {
 
 // The JPEG encoder reads 8x8 tiles. Expose RGB directly without staging a
 // second full-frame buffer or converting alpha.
-struct JpegView<'a>(&'a RgbaFrame);
+struct JpegView<'a> {
+    frame: &'a RgbaFrame,
+    origin: (u32, u32),
+    size: (u32, u32),
+}
+
+impl<'a> JpegView<'a> {
+    /// At most `count` rows of a validated frame, starting at row `y`.
+    fn rows(frame: &'a RgbaFrame, y: u32, count: u32) -> Self {
+        Self {
+            frame,
+            origin: (0, y),
+            size: (frame.width, count.min(frame.height - y)),
+        }
+    }
+
+    /// The 8x8 tile the encoder reads last, or what the frame has of it.
+    fn last_tile(&self) -> Self {
+        let (x, y) = ((self.size.0 - 1) / 8 * 8, (self.size.1 - 1) / 8 * 8);
+        Self {
+            frame: self.frame,
+            origin: (self.origin.0 + x, self.origin.1 + y),
+            size: (self.size.0 - x, self.size.1 - y),
+        }
+    }
+}
+
 impl image::GenericImageView for JpegView<'_> {
     type Pixel = image::Rgb<u8>;
     fn dimensions(&self) -> (u32, u32) {
-        (self.0.width, self.0.height)
+        self.size
     }
     fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
-        let i = y as usize * self.0.width as usize + x as usize;
-        let [r, g, b, _] = self.0.format.rgba(self.0.pixels.as_chunks::<4>().0[i]);
+        let [r, g, b, _] = self.frame.rgba_at(self.origin.0 + x, self.origin.1 + y);
         image::Rgb([r, g, b])
     }
 }
@@ -118,81 +139,61 @@ impl RgbaFrame {
         encode_rgba_to_png(&self.pixels, self.width, self.height)
     }
 
-    /// Downscale so neither edge exceeds `max_dim` (`0`: no cap) and encode.
-    /// Returns the bytes and their dimensions.
-    ///
-    /// With [`ScreenshotEncoding::Png`] the bytes are identical to
-    /// `resize_png_if_needed(&self.into_png()?, max_dim)`: PNG is lossless, so
-    /// resizing the raw pixels gives the same image as resizing the decoded
-    /// PNG, and both encode through the same encoder.
-    pub fn encode(self, max_dim: u32, encoding: ScreenshotEncoding) -> Result<(Vec<u8>, u32, u32)> {
-        let (w, h) = self.dimensions()?;
-        let (out_w, out_h) = capped_dimensions(w, h, max_dim);
-        let frame = if (out_w, out_h) == (w, h) {
-            self
-        } else {
-            Self {
-                width: out_w,
-                height: out_h,
-                format: self.format,
-                pixels: resize_rgba8(&self.pixels, w, h, out_w, out_h),
+    /// Encode a shared frame at its delivered size. The JPEG encoder reads
+    /// native tiles and PNG accepts a stream of normalized scanlines.
+    pub fn encode_pixels(&self, encoding: ScreenshotEncoding) -> Result<EncodedScreenshot> {
+        let (width, height) = self.dimensions()?;
+        let mut bytes = Vec::new();
+        match encoding {
+            ScreenshotEncoding::Png if self.format == PixelFormat::Rgba8 => {
+                bytes = encode_rgba_to_png(&self.pixels, width, height)?;
             }
-        };
-        let out = match encoding {
-            ScreenshotEncoding::Png => frame.into_png()?,
+            ScreenshotEncoding::Png => {
+                if let Some(bytes) =
+                    png_bands::encode_large(&self.pixels, self.format, (width, height))?
+                {
+                    return Ok(EncodedScreenshot {
+                        width,
+                        height,
+                        bytes,
+                        encoding,
+                    });
+                }
+                let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.set_compression(png::Compression::Fast);
+                encoder.set_filter(png::Filter::Paeth);
+                let mut writer = encoder.write_header()?;
+                let mut stream = writer.stream_writer()?;
+                self.write_rgba(&mut stream)?;
+                stream.finish()?;
+                writer.finish()?;
+            }
             ScreenshotEncoding::Jpeg { quality } => {
-                let mut bytes = Vec::new();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
-                    .encode_image(&JpegView(&frame))?;
-                bytes
+                bytes = match jpeg_bands::encode_large(self, quality)? {
+                    Some(jpeg) => jpeg,
+                    None => jpeg_bands::plain_codec(&JpegView::rows(self, 0, height), quality)?,
+                };
             }
+        }
+        Ok(EncodedScreenshot {
+            width,
+            height,
+            bytes,
+            encoding,
+        })
+    }
+
+    /// Resize before export. Owned PNGs can normalize the buffer in place.
+    pub fn encode(self, max_dim: u32, encoding: ScreenshotEncoding) -> Result<(Vec<u8>, u32, u32)> {
+        let frame = self.into_capped(max_dim)?;
+        let (w, h) = (frame.width, frame.height);
+        let bytes = match encoding {
+            ScreenshotEncoding::Png => frame.into_png()?,
+            ScreenshotEncoding::Jpeg { .. } => frame.encode_pixels(encoding)?.bytes,
         };
-        Ok((out, out_w, out_h))
-    }
-}
-
-// ── Downscale ─────────────────────────────────────────────────────────────
-
-/// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
-///
-/// `max_dim == 0` is treated as "no cap"; the original bytes are
-/// returned unchanged. Aspect ratio is preserved. The resampler is
-/// Lanczos3 — same choice the platform crates made before extraction.
-pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
-    if max_dim == 0 {
-        return Ok(png_bytes.to_vec());
-    }
-    let (w, h) = png_dimensions(png_bytes)?;
-    if !needs_resize(w, h, max_dim) {
-        return Ok(png_bytes.to_vec());
-    }
-    if w == 0 || h == 0 {
-        bail!("invalid image dimensions for resize: {w}x{h}");
-    }
-    let (new_w, new_h) = resized_dimensions(w, h, max_dim);
-
-    let cursor = std::io::Cursor::new(png_bytes);
-    let decoder = image::codecs::png::PngDecoder::new(cursor)?;
-    let color = decoder.color_type();
-    let mut buf = vec![0u8; decoder.total_bytes() as usize];
-    decoder.read_image(&mut buf)?;
-
-    match color {
-        ColorType::Rgba8 => {
-            ensure_rgba_len(buf.len(), w, h, "resize_png_if_needed")?;
-            let resized = resize_rgba8(&buf, w, h, new_w, new_h);
-            encode_rgba_to_png(&resized, new_w, new_h)
-        }
-        ColorType::Rgb8 => {
-            let img = DynamicImage::ImageRgb8(
-                ImageBuffer::from_raw(w, h, buf).ok_or_else(|| anyhow!("invalid RGB buffer"))?,
-            );
-            let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
-            let mut out = Vec::new();
-            resized.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
-            Ok(out)
-        }
-        _ => bail!("unsupported color type for resize: {color:?}"),
+        Ok((bytes, w, h))
     }
 }
 
@@ -212,9 +213,7 @@ pub fn write_crosshair_png(
     cy: f64,
     path: &str,
 ) -> Result<()> {
-    let frame = frame
-        .downscaled_to(max_dim)?
-        .map_or(frame, |(image, _)| image);
+    let frame = frame.into_capped(max_dim)?;
     let marked = crosshair_png(frame, cx, cy)?;
     let path = if let Some(rest) = path.strip_prefix('~') {
         let home = std::env::var("HOME")
@@ -235,13 +234,7 @@ pub fn write_crosshair_png(
     Ok(())
 }
 
-/// Draw a red crosshair at pixel (cx, cy) of a PNG and return the new PNG.
-pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>> {
-    crosshair_png(RgbaFrame::from_png(png_bytes)?, cx, cy)
-}
-
-/// [`crosshair_png_bytes`] on pixels that are still in memory: the same bytes
-/// without decoding the PNG they were encoded to.
+/// Mark the click on the delivered pixels and export a PNG.
 pub fn crosshair_png(frame: RgbaFrame, cx: f64, cy: f64) -> Result<Vec<u8>> {
     let mut img = ImageBuffer::from_raw(frame.width, frame.height, frame.into_rgba_bytes())
         .ok_or_else(|| anyhow!("invalid RGBA buffer"))?;
@@ -321,8 +314,7 @@ fn draw_crosshair(img: &mut ImageBuffer<image::Rgba<u8>, Vec<u8>>, cx: f64, cy: 
 
 /// Parse width and height from a PNG file's IHDR chunk.
 ///
-/// Pure byte-slice parsing — does not depend on the `image` crate's
-/// decoder. Used by `resize_png_if_needed`'s fast-path size check.
+/// Use only at an encoded ingress where the producer did not supply dimensions.
 pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
     // PNG signature: 8 bytes.
     // Then IHDR chunk: 4-byte length, 4-byte "IHDR", 4-byte width, 4-byte height.
@@ -357,9 +349,14 @@ pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 /// bytes. `Sub` and `Up` are faster still, but each predicts from one
 /// direction only, so a plain gradient along it grows 20-30x.
 ///
+/// A large frame is compressed on a few threads, into the same bytes.
+///
 /// Caller guarantees `rgba.len() == w * h * 4`.
 pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     ensure_rgba_len(rgba.len(), w, h, "encode_rgba_to_png")?;
+    if let Some(png) = png_bands::encode_large(rgba, PixelFormat::Rgba8, (w, h))? {
+        return Ok(png);
+    }
     // Encode the caller's slice directly instead of allocating a second
     // full-size pixel buffer for DynamicImage.
     let mut out = Vec::new();

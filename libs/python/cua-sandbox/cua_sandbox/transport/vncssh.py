@@ -10,10 +10,11 @@ import logging
 from typing import Any, Dict, Optional
 
 import paramiko
+from cua_sandbox._teardown import run_all
 from cua_sandbox._threads import acquire
 from cua_sandbox.transport import _vnc
 from cua_sandbox.transport._ssh import connect_ssh, run_command
-from cua_sandbox.transport.base import Transport, convert_screenshot
+from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
 
@@ -86,15 +87,16 @@ class VNCSSHTransport(Transport):
         return f"vnc://{self._vnc_host}:{self._vnc_port}"
 
     async def disconnect(self) -> None:
-        client, self._vnc_client = self._vnc_client, None
-        if client:
-            try:
-                await asyncio.to_thread(_vnc.close, client)
-            except Exception:
-                logger.debug("Closing the VNC connection failed", exc_info=True)
-        if self._ssh_client:
-            self._ssh_client.close()
-            self._ssh_client = None
+        vnc_client, self._vnc_client = self._vnc_client, None
+        ssh_client, self._ssh_client = self._ssh_client, None
+        steps = []
+        if vnc_client:
+            steps.append(lambda: asyncio.to_thread(_vnc.close, vnc_client))
+        if ssh_client:
+            steps.append(lambda: asyncio.to_thread(ssh_client.close))
+        await run_all(
+            steps, on_error=lambda error: logger.debug("Closing a connection failed: %s", error)
+        )
 
     async def send(self, action: str, **params: Any) -> Any:
         if not self._ssh_client:
@@ -113,8 +115,7 @@ class VNCSSHTransport(Transport):
         if not self._vnc_client:
             raise RuntimeError("VNC not connected")
 
-        data = await asyncio.to_thread(_vnc.capture, self._vnc_client)
-        return convert_screenshot(data, format, quality)
+        return await asyncio.to_thread(_vnc.capture, self._vnc_client, format, quality)
 
     async def get_screen_size(self) -> Dict[str, int]:
         if not self._vnc_client:

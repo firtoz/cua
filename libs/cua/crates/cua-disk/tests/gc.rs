@@ -438,6 +438,50 @@ async fn a_build_whose_vm_runs_stays() {
     assert!(!root.exists());
 }
 
+/// `cua image build` hands back a disk under `build/`, and a VM made from it
+/// is backed by it where it is: over budget, or with `--all`, that disk was
+/// deleted from under the VM.
+#[tokio::test]
+async fn a_build_output_a_vm_is_backed_by_stays() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let output = |name: &str| {
+        let dir = l.build().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        cua_disk::qcow2::write_header(&dir.join("disk-arm64.qcow2"), None).unwrap();
+        mark_used_at(&dir, days_ago(30));
+        dir
+    };
+    let (used, unused) = (output("out-1"), output("out-2"));
+    qemu_sandbox(&l, "dev", &used.join("disk-arm64.qcow2"));
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+
+    // What the VM uses cannot be told: every output stays.
+    let state = l.qemu().join("dev/state.json");
+    let whole = std::fs::read(&state).unwrap();
+    std::fs::write(&state, b"{").unwrap();
+    for all in [false, true] {
+        let g = collect(&s, opts(Some(Budget::Bytes(0)), all, false)).await;
+        assert!(g.removed.is_empty(), "{:?}", g.removed);
+    }
+    std::fs::write(&state, whole).unwrap();
+
+    let r = s.scan_at(now()).await;
+    let item = r.items.iter().find(|i| i.name == "out-1").unwrap();
+    assert_eq!(item.referenced_by, ["dev"]);
+    for all in [false, true] {
+        let g = collect(&s, opts(Some(Budget::Bytes(0)), all, false)).await;
+        assert!(used.join("disk-arm64.qcow2").exists(), "{:?}", g.removed);
+        assert_eq!(g.kept_referenced, 1);
+    }
+    assert!(!unused.exists());
+
+    // The VM is gone: an output like any other.
+    std::fs::remove_dir_all(l.qemu().join("dev")).unwrap();
+    collect(&s, opts(Some(Budget::Bytes(0)), false, false)).await;
+    assert!(!used.exists());
+}
+
 /// A checkpoint, freeze or fork (here: in another process) holds the lock
 /// from before its layer exists until a state names it.
 #[tokio::test]
@@ -813,6 +857,64 @@ async fn docker_gc_never_touches_unlabelled_or_referenced_objects() {
     // image.
     let recs: Vec<String> = ledger.records().into_iter().map(|r| r.reference).collect();
     assert!(recs.is_empty(), "{recs:?}");
+}
+
+/// A tag the SDK pulled and the user pulled again names the user's image now:
+/// cleanup removes the image the SDK pulled, never the one that took its tag.
+#[tokio::test]
+async fn an_image_that_took_over_a_pulled_tag_is_never_removed() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let ledger = cua_vmm::container::ledger::PullLedger::new(l.docker_pulls());
+    for (reference, id) in [
+        ("alpine:3.20", "sha256:alpine-old"),
+        // The engine lists it by its short name.
+        ("docker.io/library/redis:7", "sha256:redis-old"),
+        ("node:22", "sha256:node-old"),
+        ("debian:13", "sha256:debian"),
+    ] {
+        ledger.record(reference, id);
+        mark_used_at(&ledger.file(reference), days_ago(40));
+    }
+    let of = |id: &str, tags: &[&str]| image(id, tags, labels(&[]), GIB, 1);
+    let fake = Arc::new(FakeDocker {
+        images: Mutex::new(vec![
+            of("sha256:alpine-new", &["alpine:3.20"]),
+            of("sha256:alpine-old", &[]),
+            of("sha256:redis-new", &["redis:7"]),
+            of("sha256:redis-old", &[]),
+            of("sha256:node-new", &["node:22"]),
+            // The user gave the old one a name of their own.
+            of("sha256:node-old", &["mine:backup"]),
+            // Not moved: still the SDK's.
+            of("sha256:debian", &["debian:13"]),
+        ]),
+        ..Default::default()
+    });
+    let s = Scanner::new(
+        l.clone(),
+        config(Budget::Off),
+        Some(fake.clone() as Arc<dyn DockerApi>),
+        None,
+    );
+    let g = collect(&s, opts(None, true, false)).await;
+    assert!(g.removed.iter().all(|r| r.error.is_none()), "{g:?}");
+    let left: Vec<String> = (fake.images.lock().unwrap().iter())
+        .map(|i| i.id.clone())
+        .collect();
+    assert_eq!(
+        left,
+        [
+            "sha256:alpine-new",
+            "sha256:redis-new",
+            "sha256:node-new",
+            "sha256:node-old"
+        ]
+    );
+    // Nothing is left to say about them either.
+    collect(&s, opts(None, true, false)).await;
+    assert!(ledger.records().is_empty(), "{:?}", ledger.records());
+    assert_eq!(fake.images.lock().unwrap().len(), 4);
 }
 
 // ------------------------------------------------------------ fake Lume
