@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! The input profile admits every tool; the observation profile stays read-only.
+//! The observation profile stays read-only. Input must respect seat ownership.
 //! A request for the earlier nested experiment must never fall through to stock
 //! Linux dispatch.
 use async_trait::async_trait;
@@ -85,12 +85,11 @@ fn session_profile_refusal(profile: Option<&str>, tool: &str) -> Option<&'static
         None | Some("") => None,
         Some("main-v1") if matches!(tool, "list_windows" | "get_window_state") => None,
         Some("main-v1") => Some("main_observation_only"),
-        // The owner chose the full tool surface for the input profile.
-        // Pointer and key tools still go through the KWin route and its grant.
-        // The packed surface that builds its own `apps` and `computer` stays
-        // closed: it hasn't been qualified on that route.
+        // The packed tools build their own inventory. Direct AT-SPI tab
+        // selection bypasses the reserved seat. Use a controlled click instead.
         Some("main-input-v1")
-            if cfg!(target_os = "linux") && !matches!(tool, "apps" | "computer") =>
+            if cfg!(target_os = "linux")
+                && !matches!(tool, "apps" | "computer" | "select_browser_tab") =>
         {
             None
         }
@@ -278,8 +277,11 @@ mod tests {
 mod main_profile_policy_tests {
     use super::*;
     #[test]
-    fn main_input_admits_every_tool() {
+    fn main_input_allows_window_tools_and_read_only_context() {
         for tool in [
+            "browser_window_tabs",
+            "active_context",
+            "screen_lock",
             "list_windows",
             "get_window_state",
             "click",
@@ -305,17 +307,22 @@ mod main_profile_policy_tests {
         }
     }
     #[test]
-    fn main_input_keeps_the_packed_surface_closed() {
-        for tool in ["apps", "computer"] {
+    fn main_input_keeps_uncontrolled_routes_closed() {
+        for tool in ["apps", "computer", "select_browser_tab"] {
             assert_eq!(
                 session_profile_refusal(Some("main-input-v1"), tool),
                 Some("main_input_tool_unavailable")
             );
+            assert_eq!(session_profile_refusal(None, tool), None);
         }
     }
     #[test]
     fn main_profile_refuses_lifecycle_and_input_before_dispatch() {
         for tool in [
+            "active_context",
+            "screen_lock",
+            "browser_window_tabs",
+            "select_browser_tab",
             "window_control",
             "click",
             "press_key",

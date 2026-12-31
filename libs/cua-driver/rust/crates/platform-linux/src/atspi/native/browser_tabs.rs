@@ -199,6 +199,11 @@ async fn select<'a>(
     tab: &AccessibleProxy<'a>,
     frame: &RawObjectRef,
 ) -> Result<BrowserReport, Refusal> {
+    // A direct SDK call can arrive without the MCP inventory filter. A
+    // desktop accessibility action has no KWin seat or takeover checks.
+    if crate::kwin_capabilities::requested() {
+        return query.unknown();
+    }
     let Some(action) = interface_of::<ActionProxy<'_>>(tab).await else {
         return query.unknown();
     };
