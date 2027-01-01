@@ -23,12 +23,13 @@ pub(crate) fn describe(tool: &mut ToolDef) {
         .remove("foreground_fallback");
     schema["properties"]["capture_id"] = json!({
         "type":"string", "minLength":1,
-        "description":"One fresh get_window_state screenshot for all pixel steps. Use its window pixels. The batch spends this ID once, even on interruption. Observe again for a new batch."
+        "description":"Copy the complete ID from the latest window screenshot, even if the image looks unchanged. Use its pixels. The batch spends this ID once, even on interruption."
     });
     tool.description = "Run 1–64 actions on one controlled window. Set pid, window_id and session once. \
-        Use one top-level capture_id for pixel steps in the same view. End the batch after the first edit, \
-        a save or any title or layout change. Use observe:{\"include_screenshot\":true} to check the \
-        result and get the next capture_id. Group later strokes in one call, e.g. \
+        Use the latest capture_id at the top level for pixel steps. The first edit can change the title. \
+        End that batch after one edit (one stroke on a canvas). Stop at a save or layout change too. \
+        Use observe:{\"include_screenshot\":true} to check the result and get the next capture_id. \
+        Group later strokes in one call, e.g. \
         [{\"click\":{\"x\":5,\"y\":8}},{\"drag\":{\"path\":[[20,50],[40,30],[65,55]]}}]. \
         Each path includes press and release. Stops at the first failure. Inspect the result before \
         continuing and never replay delivered steps.".into();
