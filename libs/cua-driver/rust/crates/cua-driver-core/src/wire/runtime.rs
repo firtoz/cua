@@ -9,14 +9,14 @@ use crate::{
     clipboard::ClipboardBackend,
     command::Call,
     config_tools::Settings,
-    driver::{Driver, Life},
+    driver::{Driver, Life, PermissionUI, Permissions},
     health_report::{HealthCheckProvider, HealthReportTool},
     os::Os,
     perception_client::PerceptionClientHandle,
     perception_tools::Perception,
+    policy::Policy,
     protocol::ToolResult,
     recording::{DispatchClick, RecordingSession, StopBy},
-    restrictions::{self, PermissionMode, Restrictions},
     session,
 };
 use futures_util::future::BoxFuture;
@@ -64,7 +64,8 @@ pub struct Services {
     pub(crate) settings: Option<Arc<Settings>>,
     pub(crate) clipboard: Option<Arc<dyn ClipboardBackend>>,
     pub session_clipboard: Option<Arc<dyn crate::clipboard::SessionClipboardRoute>>,
-    pub(crate) provider: Option<Arc<dyn ProtectedConsentProvider>>,
+    pub(crate) ui: Option<Arc<dyn PermissionUI>>,
+    pub permissions: Arc<Permissions>,
     pub(crate) browser: Option<Arc<BrowserEngine>>,
     pub(crate) health: Option<HealthReportTool>,
     pub(crate) perception: Option<Perception>,
@@ -81,8 +82,9 @@ impl Services {
     pub fn public_tool_refusal(&self, name: &str) -> Option<&'static str> {
         self.runtime_policy.as_ref()?.public_tool_refusal(name)
     }
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(managed_floor: Policy) -> Self {
         Self {
+            permissions: Arc::new(Permissions::new(managed_floor, Policy::allow_all(), None)),
             instance: uuid::Uuid::new_v4().simple().to_string(),
             ..Default::default()
         }
@@ -247,14 +249,7 @@ impl Services {
 pub(super) trait Factory: Send + Sync {
     fn services(&self) -> &Services;
     fn services_mut(&mut self) -> &mut Services;
-    fn base(&self) -> &Restrictions;
-    fn narrow(&mut self, extra: &Restrictions);
-    fn session(
-        self: Arc<Self>,
-        life: Life,
-        r: Restrictions,
-        mode: PermissionMode,
-    ) -> Arc<dyn Bound>;
+    fn session(self: Arc<Self>, life: Life) -> Arc<dyn Bound>;
 }
 impl<B: Os> Factory for Driver<B> {
     fn services(&self) -> &Services {
@@ -263,27 +258,14 @@ impl<B: Os> Factory for Driver<B> {
     fn services_mut(&mut self) -> &mut Services {
         &mut self.services
     }
-    fn narrow(&mut self, extra: &Restrictions) {
-        self.restrictions = self.restrictions.intersect(extra);
-    }
-    fn base(&self) -> &Restrictions {
-        &self.restrictions
-    }
-    fn session(
-        self: Arc<Self>,
-        life: Life,
-        r: Restrictions,
-        mode: PermissionMode,
-    ) -> Arc<dyn Bound> {
-        self.open(life, r, mode)
+    fn session(self: Arc<Self>, life: Life) -> Arc<dyn Bound> {
+        self.open(life)
     }
 }
 pub struct Wire {
     pub(super) driver: Arc<dyn Factory>,
     pub(super) sessions: Mutex<BTreeMap<String, Arc<dyn Bound>>>,
     pub(super) prefix: String,
-    pub mode: PermissionMode,
-    pub ceiling: Option<SessionModeCeiling>,
     running: AtomicBool,
     sweeper: std::sync::OnceLock<tokio::task::AbortHandle>,
 }
@@ -316,13 +298,18 @@ impl Wire {
     #[cfg(test)]
     pub(crate) fn for_browser(
         engine: Arc<BrowserEngine>,
-        provider: Option<Arc<dyn ProtectedConsentProvider>>,
+        provider: Option<Arc<dyn PermissionUI>>,
         direct: bool,
     ) -> Self {
-        let mut w = Self::new_with_protected_consent_provider(provider);
+        let mut w = Self::with_ui(provider);
         if direct {
             w.prefix.clear()
         }
+        w.permissions = Arc::new(Permissions::new(
+            Policy::allow_all(),
+            Policy::allow_all(),
+            Some(&engine),
+        ));
         w.browser = Some(engine);
         w.defs.extend(crate::browser::definitions());
         w
@@ -394,7 +381,7 @@ impl Wire {
         format!("{}{label}", self.prefix)
     }
     pub fn new() -> Self {
-        Self::new_with_protected_consent_provider(None)
+        Self::with_ui(None)
     }
     /// Advertise the portable menu contract without installing a native input handler.
     pub fn menu_stub(platform: cua_driver_contract::Platform) -> Self {
@@ -402,19 +389,17 @@ impl Wire {
         wire.describe(Operation::Menu.definition(platform));
         wire
     }
-    pub fn new_with_protected_consent_provider(
-        provider: Option<Arc<dyn ProtectedConsentProvider>>,
-    ) -> Self {
+    pub fn with_ui(provider: Option<Arc<dyn PermissionUI>>) -> Self {
         let mut wire = Self::build(Headless::default());
-        wire.provider = provider;
+        wire.ui = provider;
         wire
     }
     pub(crate) fn build<B: Os>(os: B) -> Self {
-        let base = restrictions::configured_restrictions().unwrap_or_else(|_| Restrictions {
-            default_decision: restrictions::Decision::Deny,
-            ..Default::default()
-        });
-        let mut driver = Driver::new(os, base);
+        let mut driver = Driver::new(os, Policy::allow_all());
+        driver.services.permissions = Arc::new(
+            Permissions::configured(None)
+                .unwrap_or_else(|_| Permissions::new(Policy::default(), Policy::default(), None)),
+        );
         driver.services.instance = current_dispatch_runtime_scope()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let prefix = format!("__cua_runtime_{}:", driver.services.instance);
@@ -423,8 +408,6 @@ impl Wire {
             driver: Arc::new(driver),
             prefix,
             sessions: Default::default(),
-            mode: restrictions::configured_permission_mode().unwrap_or(PermissionMode::Standard),
-            ceiling: None,
             running: AtomicBool::new(true),
             sweeper: Default::default(),
         }
@@ -432,7 +415,7 @@ impl Wire {
     pub fn install_desktop<B: Os>(&mut self, os: B, clipboard: Arc<dyn ClipboardBackend>) {
         use Operation::*;
         let mut wire = Self::build(os.clone());
-        wire.provider = self.provider.take();
+        wire.ui = self.ui.take();
         wire.recording.observe_with(Arc::new(os.clone()));
         wire.clipboard = Some(clipboard);
         let (after, extension) = match B::PLATFORM {
@@ -524,19 +507,26 @@ impl Wire {
             });
         }
     }
-    pub fn narrow(&mut self, extra: &Restrictions) {
-        Arc::get_mut(&mut self.driver)
-            .expect("configuration is sealed")
-            .narrow(extra)
+    pub fn configure_permissions(&mut self, launch: Option<Policy>) -> Result<(), String> {
+        let mut permissions = Permissions::configured(self.browser.as_ref())?;
+        if let Some(policy) = launch {
+            permissions.launch_policy = Arc::new(policy);
+        }
+        self.permissions = Arc::new(permissions);
+        Ok(())
+    }
+    pub fn set_policy(&self, policy: Policy) {
+        self.permissions.local.set_policy(policy);
     }
     pub fn runtime_scope_key(&self) -> &str {
         &self.instance
     }
     pub fn tools_list(&self) -> Value {
+        let policies = self.permissions.policies(&self.permissions.local);
         let tools: Vec<_> = self
             .defs
             .iter()
-            .filter(|d| self.is_running() && self.driver.base().listable(&d.name))
+            .filter(|d| self.is_running() && policies.listable(&d.name))
             .filter(|d| self.public_tool_refusal(&d.name).is_none())
             .map(|d| {
                 let mut entry = d.to_list_entry();
