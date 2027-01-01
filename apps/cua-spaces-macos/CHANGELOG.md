@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.46.78](https://github.com/trycua/cua/compare/cua-spaces-v0.46.77...cua-spaces-v0.46.78) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** match Basic auth scheme case-insensitively in E2B envd requests ([#11944](https://github.com/trycua/cua/issues/11944)) ([9622f81](https://github.com/trycua/cua/commit/9622f81560dc48de25fba30bce5ea843871a2ee9))
+
+## [0.46.77](https://github.com/trycua/cua/compare/cua-spaces-v0.46.76...cua-spaces-v0.46.77) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** resolve numeric USER uids from /etc/passwd before su ([#11939](https://github.com/trycua/cua/issues/11939)) ([e8237bc](https://github.com/trycua/cua/commit/e8237bcac2cfee1cb52ea117192e39a5ea7ac2d5))
+
+## [0.46.76](https://github.com/trycua/cua/compare/cua-spaces-v0.46.75...cua-spaces-v0.46.76) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd-client:** wait on the flood signal, not a racing send-counter stall ([#11933](https://github.com/trycua/cua/issues/11933)) ([bb1abd9](https://github.com/trycua/cua/commit/bb1abd9838b38337fdfbc00e3f94c4061e1a37fb))
+* **cua-spaces:** keep rootfs symlinks on ADD and setuid bits on COPY --chown ([#11932](https://github.com/trycua/cua/issues/11932)) ([86b07f7](https://github.com/trycua/cua/commit/86b07f7348fb30929967716b114eda93719da6a1))
+
+## [0.46.75](https://github.com/trycua/cua/compare/cua-spaces-v0.46.74...cua-spaces-v0.46.75) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-desktop:** hand the drop well's paths over once ([#11931](https://github.com/trycua/cua/issues/11931)) ([f39945f](https://github.com/trycua/cua/commit/f39945fca65e7e4e2cedf0a9d200c1d2fc198466))
+
+## [0.46.74](https://github.com/trycua/cua/compare/cua-spaces-v0.46.73...cua-spaces-v0.46.74) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-ext:** start a new agent home from a phone without a deleted home's access ([#11913](https://github.com/trycua/cua/issues/11913)) ([b0b0da4](https://github.com/trycua/cua/commit/b0b0da408d3d148bab2067a867ee0c5cacad5b90))
+* **cua-spaces-web:** reject dot-dot segments in a typed repo's owner and name ([#11915](https://github.com/trycua/cua/issues/11915)) ([d84fe19](https://github.com/trycua/cua/commit/d84fe19f463a44a43f964fc14685ebf0980b7226))
+* **cua:** hide the link of a Share when it is printed ([#11904](https://github.com/trycua/cua/issues/11904)) ([1148d39](https://github.com/trycua/cua/commit/1148d39037b2164585c5e801b002168899a8bd98))
+
+## [0.46.73](https://github.com/trycua/cua/compare/cua-spaces-v0.46.72...cua-spaces-v0.46.73) (2027-01-01)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.36.36 in Cua Spaces ([#11925](https://github.com/trycua/cua/issues/11925)) ([a4fc4af](https://github.com/trycua/cua/commit/a4fc4af7b0be065fc8badbfcae4c6e1b55d715be))
+
 ## [0.46.72](https://github.com/trycua/cua/compare/cua-spaces-v0.46.71...cua-spaces-v0.46.72) (2027-01-01)
 
 
