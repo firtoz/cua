@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.28.21](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.20...cua-spacesd-v0.28.21) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-relay:** add Retry-After on 429 and sanitize 401/500 error responses ([#11857](https://github.com/trycua/cua/issues/11857)) ([48079fc](https://github.com/trycua/cua/commit/48079fcf5a2048b1eb57430081a7d067ed6741de))
+* **cua-spacesd:** apply a new directory's mode to that directory only ([#11844](https://github.com/trycua/cua/issues/11844)) ([4c717cb](https://github.com/trycua/cua/commit/4c717cb31a9d24ee1f15dbd3ebdc3257f4496566))
+
+## [0.28.20](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.19...cua-spacesd-v0.28.20) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** create new files where there are no hard links ([#11829](https://github.com/trycua/cua/issues/11829)) ([e40c9eb](https://github.com/trycua/cua/commit/e40c9ebb232c8811aeba9683c5b5702e261aba5d))
+
+## [0.28.19](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.18...cua-spacesd-v0.28.19) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** find volume mounts whose path the kernel escapes ([#11760](https://github.com/trycua/cua/issues/11760)) ([dce86ec](https://github.com/trycua/cua/commit/dce86ec31c882e0e4b6ab5d9d7cf62bed225a56d))
+* **cua-spacesd:** do not panic when started within a minute of boot ([#11781](https://github.com/trycua/cua/issues/11781)) ([a19dd0a](https://github.com/trycua/cua/commit/a19dd0a3032caafc422ff37df2bf529369843426))
+
+## [0.28.18](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.17...cua-spacesd-v0.28.18) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-relay:** use JSON-aware assertion in forget_account test ([#11719](https://github.com/trycua/cua/issues/11719)) ([7b15444](https://github.com/trycua/cua/commit/7b154442c6de0010f0cec01abd57b87276d2a4f5))
+* **cua-spacesd-server:** preserve sub-second precision for pre-epoch timestamps ([#11711](https://github.com/trycua/cua/issues/11711)) ([9e8e2be](https://github.com/trycua/cua/commit/9e8e2be4868ec1015f921d9471f18d5dea18d94a))
+* **cua-spacesd-session:** saturate frame_samples instead of silently truncating to u16 ([#11717](https://github.com/trycua/cua/issues/11717)) ([6b38294](https://github.com/trycua/cua/commit/6b3829429f0b0b2bfb9987a338418e3d7a87b46c))
+
+## [0.28.17](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.16...cua-spacesd-v0.28.17) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-spacesd-session:** prevent integer overflow in rate controller arithmetic ([#11703](https://github.com/trycua/cua/issues/11703)) ([54e2972](https://github.com/trycua/cua/commit/54e29726f2885d3e84c1f43aa0bdb994699305c4))
+* **cua-spacesd-supervise:** prevent poll timeout overflow on large durations ([#11695](https://github.com/trycua/cua/issues/11695)) ([ffa4a5c](https://github.com/trycua/cua/commit/ffa4a5cc3de66b2756dd8604f49e382ae0e69d84))
+
 ## [0.28.16](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.15...cua-spacesd-v0.28.16) (2026-12-31)
 
 

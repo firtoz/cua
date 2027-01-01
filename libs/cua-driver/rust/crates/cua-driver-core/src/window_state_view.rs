@@ -1013,21 +1013,102 @@ fn strip_bounds(s: &str) -> &str {
 
 fn identity_of(indent: usize, after_index: &str) -> String {
     let role = after_index.split_whitespace().next().unwrap_or("");
-    let id = after_index.find("id=").map(|p| {
-        let tail = &after_index[p + 3..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || c == ']')
-            .unwrap_or(tail.len());
-        &tail[..end]
-    });
-    // A quoted string right after the role is the title; after `=` it is the
-    // value, which changes and so cannot identify the row.
+    let id = attribute_id(after_index);
     let label = after_index
         .split_once(char::is_whitespace)
         .map(|(_, tail)| tail.trim_start())
         .and_then(|tail| tail.strip_prefix('"'))
         .and_then(|tail| tail.split('"').next());
     format!("{indent}|{role}|{}", id.or(label).unwrap_or(""))
+}
+
+/// Extract the top-level `id=<value>` attribute from a row's trailing `[...]`
+/// block, ignoring any trailing Linux bounds suffix, quoted text, nested
+/// bracket groups, and keys that merely end in `id=`.
+fn attribute_id(s: &str) -> Option<&str> {
+    let s = strip_bounds(s);
+    if !s.ends_with(']') {
+        return None;
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut top_start = None;
+    let mut last_block = None;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'[' => {
+                if depth == 0 {
+                    top_start = Some(i);
+                }
+                depth += 1;
+            }
+            b']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    last_block = top_start.take().map(|st| (st, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    let (start, end) = last_block?;
+    if in_quotes || end + 1 != s.len() {
+        return None;
+    }
+    let inner = &s[start + 1..end];
+    let inner_bytes = inner.as_bytes();
+    in_quotes = false;
+    escaped = false;
+    depth = 0;
+    let mut at_token_start = true;
+    for (i, &b) in inner_bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if depth == 0 && at_token_start && inner_bytes[i..].starts_with(b"id=") {
+            let tail = &inner[i + 3..];
+            let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            let val = &tail[..end];
+            return (!val.is_empty()).then_some(val);
+        }
+        match b {
+            b'"' => {
+                in_quotes = true;
+                at_token_start = false;
+            }
+            b'[' => {
+                depth += 1;
+                at_token_start = false;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                at_token_start = false;
+            }
+            _ => {
+                at_token_start = depth == 0 && b.is_ascii_whitespace();
+            }
+        }
+    }
+    None
 }
 
 fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
@@ -1096,6 +1177,11 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
             Op::Ins(n) => inss.push(n),
             Op::Equal(o, n) => {
                 flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+                // The same text, but the row became addressable or stopped
+                // being so.
+                if old[o].index.is_some() != new[n].index.is_some() {
+                    report.changed.push(new[n].report());
+                }
                 if let Some(oi) = old[o].index {
                     let delta = shift(o, n);
                     match &mut run {
@@ -1316,8 +1402,14 @@ fn sparse_diff(a: &[Row], b: &[Row], prefix: usize, ops: &mut Vec<Op>) -> Result
 }
 
 impl DiffReport {
+    /// Whether every row is as it was, index included. Rows can move without
+    /// another row changing: a `query` read keeps whole-tree indices and does
+    /// not show what was added above its matches.
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+        self.added.is_empty()
+            && self.changed.is_empty()
+            && self.removed.is_empty()
+            && self.reindexed.is_empty()
     }
 
     fn render_len(&self) -> usize {
@@ -2559,6 +2651,94 @@ mod tests {
     }
 
     #[test]
+    fn diff_identity_uses_bracket_id_not_quoted_text() {
+        assert_eq!(
+            identity_of(0, "AXButton \"Save\" [id=btn1]"),
+            "0|AXButton|btn1"
+        );
+        assert_eq!(
+            identity_of(2, "AXStaticText = \"id=hello\" [id=real_id]"),
+            "2|AXStaticText|real_id"
+        );
+        assert_eq!(
+            identity_of(0, "AXButton \"id=fake\" [id=actual actions=[press]]"),
+            "0|AXButton|actual"
+        );
+        assert_eq!(
+            identity_of(0, "AXStaticText = \"id=not_this\""),
+            "0|AXStaticText|"
+        );
+        assert_eq!(identity_of(0, "AXButton \"Save\""), "0|AXButton|Save");
+        assert_eq!(identity_of(0, "AXGroup"), "0|AXGroup|");
+    }
+
+    #[test]
+    fn attribute_id_ignores_quoted_values_and_handles_nested_brackets() {
+        assert_eq!(attribute_id("AXButton [id=btn1]"), Some("btn1"));
+        assert_eq!(
+            attribute_id("AXButton [id=btn1 actions=[press]]"),
+            Some("btn1")
+        );
+        assert_eq!(attribute_id("AXButton \"Save\""), None);
+        assert_eq!(attribute_id("AXButton \"id=fake\" [id=real]"), Some("real"));
+        assert_eq!(attribute_id("AXStaticText = \"id=val\""), None);
+        assert_eq!(attribute_id("AXGroup"), None);
+        assert_eq!(attribute_id("AXButton [actions=[press]]"), None);
+        assert_eq!(
+            attribute_id("Edit \"Name\" [value=\"id=fake ]\" id=real actions=[press]]"),
+            Some("real")
+        );
+        assert_eq!(
+            attribute_id("Edit \"Name\" [placeholder=\"[id=nope]\" id=real]"),
+            Some("real")
+        );
+        assert_eq!(attribute_id("Edit \"Name\" [value=\"id=fake ]\"]"), None);
+        assert_eq!(
+            attribute_id("Edit \"Name\" [value=\"escaped \\\" ] id=fake\" id=real]"),
+            Some("real")
+        );
+        assert_eq!(
+            attribute_id("Edit \"Name\" [value=\"trailing \\\\\" id=real]"),
+            Some("real")
+        );
+        assert_eq!(
+            attribute_id("Edit \"Name\" [actions=[id=nested] id=real]"),
+            Some("real")
+        );
+        assert_eq!(attribute_id("Edit \"Name\" [actions=[id=nested]]"), None);
+        assert_eq!(
+            attribute_id("Edit \"Name\" [custom_actions=[\"id=nested ]\"]]"),
+            None
+        );
+        assert_eq!(attribute_id("Edit \"[unbalanced\" [id=real]"), Some("real"));
+        assert_eq!(attribute_id("Edit \"unclosed [id=fake]"), None);
+        assert_eq!(attribute_id("Edit \"Name\" [id=]"), None);
+        assert_eq!(identity_of(0, "Edit \"Name\" [id=]"), "0|Edit|Name");
+        assert_eq!(attribute_id("Edit [label=café id=ok]"), Some("ok"));
+    }
+
+    #[test]
+    fn diff_identity_handles_linux_trailing_bounds_and_key_boundaries() {
+        assert_eq!(
+            identity_of(0, "PushButton \"Save\" [id=btn1] @(100,200) 80x30"),
+            "0|PushButton|btn1"
+        );
+        assert_eq!(
+            identity_of(
+                2,
+                "PushButton \"Save\" [id=btn1 actions=[click]] @(-10,20) 80x30"
+            ),
+            "2|PushButton|btn1"
+        );
+        assert_eq!(attribute_id("PushButton \"Save\" @(100,200) 80x30"), None);
+        assert_eq!(attribute_id("AXButton [pid=123 window_id=7]"), None);
+        assert_eq!(attribute_id("AXButton [pid=123 id=ok]"), Some("ok"));
+        assert_eq!(attribute_id("AXButton [value=\"x\"id=nope]"), None);
+        assert_eq!(attribute_id("AXButton [actions=[x]id=nope]"), None);
+        assert_eq!(attribute_id("AXButton [actions=[x ]id=nope]"), None);
+    }
+
+    #[test]
     fn large_diff_reindexes_repeated_rows_between_an_insert_and_a_removal() {
         let rows = |first: usize| {
             (first..first + 2500)
@@ -2639,6 +2819,46 @@ mod tests {
         let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- AXButton \"Middle\"\n- [3] AXButton \"Bottom\"";
         let report = diff_markdown(old, new).unwrap();
         assert_eq!(report.reindexed, [(0, 0, 1), (2, 2, 1)]);
+    }
+
+    /// A query read shows only matching rows but keeps their indices in the
+    /// whole tree, so a control that appears above them moves them unseen.
+    #[test]
+    fn rows_that_only_moved_are_not_reported_as_no_change() {
+        let first =
+            "- [0] AXWindow \"Doc\"\n  - [40] AXButton \"Save\"\n  - [41] AXButton \"Save As\"";
+        let moved =
+            "- [0] AXWindow \"Doc\"\n  - [41] AXButton \"Save\"\n  - [42] AXButton \"Save As\"";
+        let context = query_ctx(7040, "save");
+        let (mut c1, mut s1) = payload("s00000f01", first);
+        apply(&opts(json!({})), &context, &mut c1, &mut s1);
+        let (mut c2, mut s2) = payload("s00000f02", moved);
+        apply(
+            &opts(json!({"since": "latest"})),
+            &context,
+            &mut c2,
+            &mut s2,
+        );
+        assert_eq!(s2["since_status"], "diff");
+        let text = text_of(&c2);
+        assert!(!text.contains("indices are as before"), "{text}");
+        assert!(text.contains("reindexed: [40-41] -> [41-42]"), "{text}");
+        assert_ne!(s1["ui_tree_revision"], s2["ui_tree_revision"]);
+    }
+
+    #[test]
+    fn a_row_that_gains_or_loses_its_index_is_a_change() {
+        let plain = "- [0] AXWindow \"Doc\"\n  - AXButton \"Save\"\n  - AXStaticText = \"a\"";
+        let indexed = "- [0] AXWindow \"Doc\"\n  - [1] AXButton \"Save\"\n  - AXStaticText = \"a\"";
+        for (old, new, row) in [
+            (plain, indexed, "~ [1] AXButton \"Save\""),
+            (indexed, plain, "~ AXButton \"Save\""),
+        ] {
+            let report = diff_markdown(old, new).unwrap();
+            assert!(report.added.is_empty() && report.removed.is_empty());
+            let text = report.render("sA", Some("sB"), None);
+            assert!(text.lines().any(|line| line == row), "{text}");
+        }
     }
 
     #[test]

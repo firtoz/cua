@@ -1,5 +1,73 @@
 # Changelog
 
+## [0.4.87](https://github.com/trycua/cua/compare/bench-v0.4.86...bench-v0.4.87) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop only the run that was named, not a later one in its directory ([#11883](https://github.com/trycua/cua/issues/11883)) ([ddc3812](https://github.com/trycua/cua/commit/ddc3812efb5ef1e5c64be8af87f2522921af7c28))
+
+## [0.4.86](https://github.com/trycua/cua/compare/bench-v0.4.85...bench-v0.4.86) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** report runs cb prune could not delete ([#11862](https://github.com/trycua/cua/issues/11862)) ([7b3da43](https://github.com/trycua/cua/commit/7b3da43f52dc920bb560d431350ce942da710af2))
+
+## [0.4.85](https://github.com/trycua/cua/compare/bench-v0.4.84...bench-v0.4.85) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop runs with a relative --output-dir from any directory ([#11847](https://github.com/trycua/cua/issues/11847)) ([3b15293](https://github.com/trycua/cua/commit/3b152932dea1d2866330b07586dcaf6a640a821f))
+
+## [0.4.84](https://github.com/trycua/cua/compare/bench-v0.4.83...bench-v0.4.84) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** press the middle button on computer-server sessions ([#11832](https://github.com/trycua/cua/issues/11832)) ([0b762df](https://github.com/trycua/cua/commit/0b762df3a8229924c685c2eeff1623431e54b7ee))
+
+## [0.4.83](https://github.com/trycua/cua/compare/bench-v0.4.82...bench-v0.4.83) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** size sandboxes from a task's cpu and memory ([#11814](https://github.com/trycua/cua/issues/11814)) ([9499359](https://github.com/trycua/cua/commit/9499359af22420ff51ddec0ac8f0f7dfca53e14f))
+
+## [0.4.82](https://github.com/trycua/cua/compare/bench-v0.4.81...bench-v0.4.82) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** score OSWorld refusals given in the agent's answer ([#11807](https://github.com/trycua/cua/issues/11807)) ([5b284d6](https://github.com/trycua/cua/commit/5b284d6a0f5e14d2af889b3c8374b00044660696))
+
+## [0.4.81](https://github.com/trycua/cua/compare/bench-v0.4.80...bench-v0.4.81) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** count only clicks in DatasetSession.points ([#11770](https://github.com/trycua/cua/issues/11770)) ([5f2901f](https://github.com/trycua/cua/commit/5f2901fefb94b93a0ea10a85473441fa5fc763d5))
+* **cua-bench:** export Gemini actions as agent tool calls in trajectory.json ([#11746](https://github.com/trycua/cua/issues/11746)) ([890b709](https://github.com/trycua/cua/commit/890b70977d6da4e197c3bfb6f43d6faad634362b))
+* **cua-bench:** expose a task's ports on built-in images ([#11779](https://github.com/trycua/cua/issues/11779)) ([aa11939](https://github.com/trycua/cua/commit/aa1193907c09f400bd334669b5fc2638e290d34b))
+* **cua-bench:** open dataset tasks without a sandbox in cb interact ([#11768](https://github.com/trycua/cua/issues/11768)) ([24a5b0b](https://github.com/trycua/cua/commit/24a5b0b430d555d7a756fd4a1e26f0423963dcc6))
+* **cua-bench:** open dataset tasks without a sandbox in Environment.reset ([#11753](https://github.com/trycua/cua/issues/11753)) ([6d8f5fc](https://github.com/trycua/cua/commit/6d8f5fcfdc28d29419545dd2566f958322e4122c))
+* **cua-bench:** run the agent --agent-import-path names ([#11799](https://github.com/trycua/cua/issues/11799)) ([23fd8b5](https://github.com/trycua/cua/commit/23fd8b5a99a8ebe3eb14de90b0e25dc2120e618e))
+
+## [0.4.80](https://github.com/trycua/cua/compare/bench-v0.4.79...bench-v0.4.80) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** use retention.format_size in cb prune to avoid rounding to 1024 ([#11710](https://github.com/trycua/cua/issues/11710)) ([d573c58](https://github.com/trycua/cua/commit/d573c583ddd00c167707ea8f7e1d677e9f6a0a92))
+
+## [0.4.79](https://github.com/trycua/cua/compare/bench-v0.4.78...bench-v0.4.79) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** use time.monotonic for elapsed durations and timeout loops ([#11690](https://github.com/trycua/cua/issues/11690)) ([666a871](https://github.com/trycua/cua/commit/666a87126fd403215de73343c36e34f9cb936794))
+
 ## [0.4.78](https://github.com/trycua/cua/compare/bench-v0.4.77...bench-v0.4.78) (2026-12-31)
 
 
