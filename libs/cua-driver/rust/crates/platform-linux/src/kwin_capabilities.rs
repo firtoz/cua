@@ -39,6 +39,8 @@ fn describe_controlled_input(name: &str, tool: &mut Value) {
         "click" => "Click a controlled window. Use count 2 for a left double-click or button right for a single context click. Locate controls with a fresh element_token or use x/y from the window image and its capture_id. Observe again after opening a menu or changing tools.",
         "hover" => "Move the agent pointer to x/y in the controlled window's fresh screenshot with its capture_id.",
         "scroll" => "Scroll at x/y in the controlled window's fresh screenshot with its capture_id.",
+        "press_key" => "Send a key or shortcut to the controlled window, for example key \"ctrl+s\". Omit capture_id. To change focus, click the field first.",
+        "type_text" => "Type into the focused field of the controlled window. Click the field first if needed. Omit capture_id.",
         _ => return,
     };
     tool["description"] = json!(details);
@@ -63,7 +65,25 @@ fn describe_controlled_input(name: &str, tool: &mut Value) {
         target["description"] = json!("Exact window target instead of flat pid and window_id.");
         target["properties"]["kind"]["enum"] = json!(["window"]);
     }
-    if name == "drag" {
+    if matches!(name, "press_key" | "type_text") {
+        // kwin_mvp::input::keyboard targets the window. A focus click
+        // consumes its own capture and cannot be part of a keyboard action.
+        let fields = props.as_object_mut().unwrap();
+        for field in [
+            "x",
+            "y",
+            "coordinate_frame",
+            "coordinate_space",
+            "capture_id",
+            "element_token",
+        ] {
+            fields.remove(field);
+        }
+        if let Some(delay) = fields.get_mut("delay_ms") {
+            delay["maximum"] = json!(0);
+            delay["description"] = json!("Only unpaced text is supported.");
+        }
+    } else if name == "drag" {
         props["button"]["enum"] = json!(["left"]);
         props.as_object_mut().unwrap().remove("modifier");
         props["from_x"]["description"] = json!("Start X in window screenshot pixels.");
@@ -207,6 +227,45 @@ impl RuntimeToolPolicy for KwinRuntimePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controlled_keyboard_actions_only_offer_window_input() {
+        use cua_driver_contract::Platform;
+        use cua_driver_core::wire::Operation;
+
+        for op in [Operation::PressKey, Operation::TypeText] {
+            let name = op.name();
+            let mut tool = op.definition(Platform::Linux).to_list_entry();
+            assert!(tool["inputSchema"]["properties"]["capture_id"].is_object());
+            describe_controlled_input(name, &mut tool);
+            let props = &tool["inputSchema"]["properties"];
+            assert_eq!(props["scope"]["enum"], json!(["window"]));
+            assert_eq!(props["delivery_mode"]["enum"], json!(["background"]));
+            assert_eq!(
+                props["target"]["properties"]["kind"]["enum"],
+                json!(["window"])
+            );
+            assert!(props.get("ui_tree_revision").is_some());
+            for key in [
+                "capture_id",
+                "coordinate_space",
+                "coordinate_frame",
+                "element_token",
+                "x",
+                "y",
+            ] {
+                assert!(props.get(key).is_none(), "{name}.{key}");
+            }
+            if name == "press_key" {
+                assert_eq!(props["key"]["type"], "string");
+                assert_eq!(props["modifiers"]["type"], "array");
+                assert!(props.get("delay_ms").is_none());
+            } else {
+                assert_eq!(props["text"]["type"], "string");
+                assert_eq!(props["delay_ms"]["maximum"], 0);
+            }
+        }
+    }
 
     #[test]
     fn malformed_selection_never_enables_a_requested_private_route() {
