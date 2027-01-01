@@ -915,6 +915,35 @@ fn an_image_is_registered_only_when_actions_may_name_it() {
 }
 
 #[test]
+fn an_inline_screenshot_without_a_tree_names_its_own_capture() {
+    fn check<const OS: char>() {
+        let os = Fake::<OS>::default();
+        let mut previous = String::new();
+        for full in [false, true] {
+            let response = os.answer(json!({
+                "include_accessibility_tree": false, "full_output": full
+            }));
+            let id = response["structuredContent"]["capture_id"]
+                .as_str()
+                .unwrap();
+            assert_ne!(id, previous);
+            let shown = parts(&response);
+            assert!(shown.iter().any(|part| part == "<image/png>"));
+            let headers: Vec<_> = shown.iter().filter(|s| s.contains("capture_id=")).collect();
+            assert_eq!(headers.len(), 1);
+            assert_eq!(
+                headers[0],
+                &format!("window_id=9 pid=4 size=4x2 capture_id={id}")
+            );
+            previous = id.to_owned();
+        }
+    }
+    check::<LINUX>();
+    check::<MACOS>();
+    check::<WINDOWS>();
+}
+
+#[test]
 fn a_file_replaces_the_inline_image() {
     fn check<const OS: char>() {
         let directory = tempfile::tempdir().unwrap();

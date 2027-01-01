@@ -117,8 +117,14 @@ impl ResponseParts<'_> {
             }
         }
         let Some(walked) = walked else {
-            // macOS names the window for a screenshot-only read too.
-            if self.platform == Platform::Macos {
+            // The view appends capture_id to this header. Clients that read
+            // only MCP content need it even when they skipped the tree.
+            // File output supplies its own header in frame().
+            if self.platform == Platform::Macos
+                || image.is_some_and(|image| {
+                    image.output.content.is_some() && image.output.capture_id.is_some()
+                })
+            {
                 self.content.push(Content::text(summary));
             }
             return None;
